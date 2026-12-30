@@ -14,6 +14,7 @@ backs up your saved games on the way. For Windows, Linux and macOS.
   start unticked, with the reason shown.
 - **Saves are safe.** Disks on the drive are never overwritten, and changed ones are backed up
   before every sync.
+- **File names explained.** Click the **i** to see what `[cr QTX]`, `[a2]` or `+6D` means.
 - **Your folder layout.** Flat, a folder per game, or by first letter.
 - **Your own files stay.** Games that did not come from RomM are listed and left alone.
 
@@ -24,7 +25,7 @@ backs up your saved games on the way. For Windows, Linux and macOS.
 |---|---|
 | ![The C64 mode](docs/pi1541.png) | ![The review before a sync](docs/review.png) |
 | ![Dark theme](docs/gotek-dark.png) | ![Settings](docs/settings.png) |
-| ![Moving games to another folder layout](docs/layout.png) | |
+| ![Moving games to another folder layout](docs/layout.png) | ![The abbreviations in a file name explained](docs/explain.png) |
 
 The games in the screenshots are invented.
 </details>

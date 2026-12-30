@@ -57,6 +57,11 @@ main { flex: 1; overflow-y: auto; padding: 0 16px 16px; }
 .version { display: flex; align-items: center; gap: 10px; padding: 4px 0; }
 .version .file { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .version input:not(:checked) ~ .file { color: var(--dim); }
+.info { width: 18px; height: 18px; padding: 0; margin-left: 8px; border-radius: 50%; font: italic 700 12px/1 Georgia, serif; color: var(--accent); vertical-align: 1px; }
+.info[aria-expanded="true"] { background: var(--accent); color: var(--on-accent); }
+.meaning { scroll-margin: 12px; display: grid; grid-template-columns: fit-content(40%) 1fr; gap: 3px 14px; margin: 2px 0 8px 26px; padding: 8px 12px; background: var(--bg); border-radius: 8px; }
+.meaning dt { font-weight: 600; overflow-wrap: anywhere; }
+.meaning dd { margin: 0; }
 .actions { display: flex; gap: 16px; align-items: center; margin-bottom: 6px; }
 .empty { text-align: center; padding: 70px 20px; color: var(--dim); }
 .empty button { margin-top: 14px; }

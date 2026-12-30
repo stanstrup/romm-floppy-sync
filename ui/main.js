@@ -1,3 +1,5 @@
+import { explain } from "./tags.js";
+
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
@@ -15,6 +17,7 @@ const state = {
   root: "", // where the selected drive can be opened
   preview: null,
   open: new Set(),
+  explained: new Set(), // ids of the files whose name is explained
   saving: new Map(), // game id -> promise
   error: "",
   request: 0, // counts loads, so that a slow answer to an old one is ignored
@@ -220,7 +223,24 @@ function gameRow(game, copy, kept) {
 }
 
 function versions(game, copy, kept) {
-  const row = (f) => h("label.version", {},
+  const info = (f, meanings) => h("button.info", {
+    type: "button", title: "What do the abbreviations mean?", "aria-label": `Explain ${f.name}`, "aria-expanded": String(state.explained.has(f.id)),
+    onclick: (e) => {
+      const show = !state.explained.has(f.id);
+      show ? state.explained.add(f.id) : state.explained.delete(f.id);
+      e.currentTarget.setAttribute("aria-expanded", String(show));
+      const line = e.currentTarget.closest(".version");
+      if (!show) return line.nextElementSibling.remove();
+      line.after(meaning(meanings));
+      line.nextElementSibling.scrollIntoView({ block: "nearest" });
+    },
+  }, "i");
+  const meaning = (meanings) => h("dl.meaning", {}, meanings.map(([tag, text]) => [h("dt", {}, tag), h("dd", {}, text)]));
+  const row = (f) => {
+    const meanings = explain(state.mode, f.name);
+    return [versionRow(f, meanings.length > 0 && info(f, meanings)), meanings.length > 0 && state.explained.has(f.id) && meaning(meanings)];
+  };
+  const versionRow = (f, explainButton) => h("label.version", {},
     h("input", {
       type: "checkbox", checked: f.ticked, "data-file": f.id,
       onchange: (e) => {
@@ -228,7 +248,7 @@ function versions(game, copy, kept) {
         setPicks(game, ticked(game));
       },
     }),
-    h("span.file", {}, f.name),
+    h("span.file", {}, f.name, explainButton),
     f.reason && h("span.chip", {}, f.reason),
     copy.has(f.id) && h("span.chip.copy", {}, "Copy"),
     kept.has(f.id) && h("span.chip.on", {}, "On drive"),

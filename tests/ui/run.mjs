@@ -122,6 +122,15 @@ try {
   assert.equal(mock.notes.length, 1);
   assert.equal(mock.notes[0].title, "gotek");
   assert.equal(mock.notes[0].content, "- `Moss Keeper (1991)(Fernlight)(Disk 1 of 2)[cr QTX].adf`\n- `Moss Keeper (1991)(Fernlight)(Disk 2 of 2)[cr QTX].adf`");
+  const info = `document.querySelectorAll(".version")[7].querySelector(".info")`;
+  const ticks = () => js(`return [...document.querySelectorAll(".version input")].map((i) => i.checked)`);
+  const before = await ticks();
+  await js(`${info}.click()`);
+  assert.match(await text(".meaning"), /Trained by LNR: 4 cheats you can turn on/);
+  assert.deepEqual(await ticks(), before, "the (i) button does not tick the file");
+  await shot("explain");
+  await js(`${info}.click()`);
+  assert.equal(await js(`return document.querySelectorAll(".meaning").length`), 0);
   await shot("gotek");
   await theme("dark"); await shot("gotek-dark"); await theme("light");
 
