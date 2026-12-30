@@ -86,10 +86,11 @@ const theme = (value) => cdp("Emulation.setEmulatedMedia", { features: [{ name: 
 
 try {
   let page;
-  for (let i = 0; !page && i < 100; i++) {
-    await sleep(150);
+  for (let i = 0; !page && i < 240; i++) { // the first start can be slow
+    await sleep(250);
     page = await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json()).then((l) => l.find((t) => t.type === "page")).catch(() => null);
   }
+  assert.ok(page, `the window did not open (exit code ${app.exitCode})`);
   ws = new WebSocket(page.webSocketDebuggerUrl);
   ws.onmessage = ({ data }) => {
     const m = JSON.parse(data);

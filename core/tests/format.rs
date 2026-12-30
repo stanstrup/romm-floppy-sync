@@ -94,7 +94,8 @@ fn formats_a_virtual_disk() {
             let want = if mb == 300 { "MBR FAT32 PI1541 29" } else { "MBR FAT32 PI1541 32000" };
             assert!(got.starts_with(want) && got.ends_with("True"), "{got}");
         }
-        diskpart(format!("select vdisk file=\"{file}\"\r\ndetach vdisk\r\n"));
-        std::fs::remove_file(&image).unwrap();
+        println!("{mb} MB: formatted twice, now cleaning up");
+        ps(&format!("Dismount-DiskImage '{file}' | Out-Null"));
+        let _ = std::fs::remove_file(&image);
     }
 }
