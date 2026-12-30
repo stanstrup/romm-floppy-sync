@@ -5,7 +5,6 @@ use crate::mode::{Folders, Layout, Mode};
 use crate::names::{game_folders, is_generic, safe, split_ext, suffix};
 use crate::picks::{playable, selected, Picks};
 use crate::romm::{sha1_hex, Rom, RomFile};
-use crate::testkit::TOOLS_DIR;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -40,7 +39,7 @@ impl Manifest {
 /// The game files on the drive.
 pub struct Index {
     base: PathBuf,
-    prefix: &'static str,
+    prefix: String,
     /// Lower-case path to path. Paths are relative to the games folder.
     files: BTreeMap<String, String>,
     hashes: HashMap<PathBuf, Option<(u64, String)>>,
@@ -51,11 +50,11 @@ pub struct Index {
 
 impl Index {
     pub fn scan(mode: Mode, root: &Path, backup: Option<&Path>) -> Result<Index> {
-        let base = mode.games_path(root);
+        let prefix = mode.games_dir(root);
+        let base = join(root, &prefix);
         let skip = |rel: &str| {
             let first = rel.split('/').next().unwrap_or("").to_lowercase();
-            rel.ends_with(PART)
-                || mode == Mode::Gotek && (first == "ff" || first == TOOLS_DIR.to_lowercase())
+            rel.ends_with(PART) || mode.system_dirs().contains(&first.as_str())
         };
         let found = if base.is_dir() { walk(&base, &skip)? } else { vec![] };
         let files = found
@@ -69,10 +68,10 @@ impl Index {
             if let Ok(older) = fs::read_dir(backup.join("older")) {
                 dirs.extend(older.flatten().map(|e| e.path()));
             }
-            earlier = dirs.iter().map(|d| mode.games_path(d)).filter(|d| d.is_dir()).collect();
+            earlier = dirs.iter().map(|d| join(d, &prefix)).filter(|d| d.is_dir()).collect();
         }
         let manifest = Manifest::load(root);
-        Ok(Index { base, prefix: mode.games_dir(), files, hashes: HashMap::new(), manifest, earlier })
+        Ok(Index { base, prefix, files, hashes: HashMap::new(), manifest, earlier })
     }
 
     /// Path below the root of the drive.
@@ -87,13 +86,15 @@ impl Index {
             .as_ref()
     }
 
-    /// True if the file is, or was in a backup, the one with this checksum.
-    fn was(&mut self, rel: &str, sha1: &str) -> bool {
-        let paths: Vec<PathBuf> = std::iter::once(&self.base)
-            .chain(&self.earlier)
-            .map(|d| join(d, rel))
-            .collect();
-        paths.into_iter().any(|p| self.hash(p).is_some_and(|(_, h)| h.eq_ignore_ascii_case(sha1)))
+    /// The checksums that a file has now and had in earlier backups. Only versions of one of
+    /// these sizes are read, because reading a whole library takes minutes.
+    fn checksums(&mut self, rel: &str, sizes: &HashSet<u64>) -> Vec<String> {
+        let paths: Vec<PathBuf> = std::iter::once(&self.base).chain(&self.earlier).map(|d| join(d, rel)).collect();
+        paths
+            .into_iter()
+            .filter(|p| fs::metadata(p).is_ok_and(|m| sizes.contains(&m.len())))
+            .filter_map(|p| self.hash(p).map(|(_, h)| h.clone()))
+            .collect()
     }
 }
 
@@ -107,9 +108,10 @@ pub struct Target<'a> {
 }
 
 /// The folder for a game's first letter. Digits and everything else share one.
-fn letter(folder: &str) -> String {
+fn letter(mode: Mode, folder: &str) -> String {
     match folder.chars().next() {
         Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase().to_string(),
+        _ if mode == Mode::Everdrive => "0-9".into(),
         _ => "#".into(),
     }
 }
@@ -148,7 +150,7 @@ pub fn targets<'a>(mode: Mode, layout: Layout, roms: &'a [Rom], wanted: &dyn Fn(
                 _ => folder.clone(),
             };
             if layout.letters {
-                path = format!("{}/{path}", letter(folder));
+                path = format!("{}/{path}", letter(mode, folder));
             }
             let mut rel = format!("{path}{ext}");
             if used.contains(&rel.to_lowercase()) {
@@ -276,14 +278,19 @@ impl Matcher<'_> {
             })
         });
         // 4. By its contents, now or in an earlier backup.
-        let left = step(self, left, &mut |m, t| {
-            let sha1 = t.file.sha1()?;
-            if !matches!(suffix(&t.file.file_name).as_str(), ".zip" | ".adz") {
-                let free: Vec<String> = m.free.values().cloned().collect();
-                let rel = free.into_iter().find(|rel| m.index.was(rel, sha1))?;
-                return m.take(&rel, false);
+        let plain = |t: &Target| !matches!(suffix(&t.file.file_name).as_str(), ".zip" | ".adz");
+        let sizes: HashSet<u64> = left.iter().filter(|t| plain(t)).map(|t| t.file.file_size_bytes).collect();
+        let mut by_sha1: HashMap<String, Vec<String>> = HashMap::new();
+        if !sizes.is_empty() {
+            for rel in self.free.values() {
+                for sha1 in self.index.checksums(rel, &sizes) {
+                    by_sha1.entry(sha1).or_default().push(rel.clone());
+                }
             }
-            None
+        }
+        let left = step(self, left, &mut |m, t| {
+            let paths = by_sha1.get(&t.file.sha1()?.to_lowercase()).filter(|_| plain(t))?;
+            paths.iter().find_map(|rel| m.take(rel, false))
         });
         if !by_name {
             return (found, left);

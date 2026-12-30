@@ -64,12 +64,12 @@ fn check_folders(root: &Path, dest: &Path) -> Result<()> {
 }
 
 /// Compares contents, because neither the Gotek nor the Pi has a clock and file dates cannot
-/// be trusted.
-pub fn run(root: &Path, dest: &Path, job: &Job) -> Result<Summary> {
+/// be trusted. Files in `leave` are not backed up.
+pub fn run(root: &Path, dest: &Path, leave: &HashSet<String>, job: &Job) -> Result<Summary> {
     check_folders(root, dest)?;
     let lists = Manifest::load(root).lists;
     let skip = |rel: &str| {
-        rel.ends_with(PART) || rel == MANIFEST || rel.eq_ignore_ascii_case("image_a.cfg")
+        rel.ends_with(PART) || rel == MANIFEST || rel.eq_ignore_ascii_case("image_a.cfg") || leave.contains(rel)
     };
     let files = walk(root, &skip)?;
     let older = older_now(dest);

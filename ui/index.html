@@ -9,11 +9,12 @@
 </head>
 <body>
   <header>
-    <div class="modes" role="radiogroup" aria-label="Floppy emulator">
+    <div class="modes" role="radiogroup" aria-label="Device">
       <button role="radio" data-mode="gotek"><b>Amiga</b> Gotek</button>
       <button role="radio" data-mode="pi1541"><b>C64</b> Pi1541</button>
+      <button role="radio" data-mode="everdrive"><b>Mega Drive</b> EverDrive</button>
     </div>
-    <label class="field">Collection <select id="collection"></select></label>
+    <label class="field">Games <select id="collection"></select></label>
     <label class="field">Drive <select id="drive"></select></label>
     <button id="refresh" title="Look for drives again">Refresh</button>
     <span class="grow"></span>

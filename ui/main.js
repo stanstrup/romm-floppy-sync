@@ -3,7 +3,9 @@ import { explain } from "./tags.js";
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const EMULATOR = { gotek: "Gotek", pi1541: "Pi1541" };
+const EMULATOR = { gotek: "Gotek", pi1541: "Pi1541", everdrive: "EverDrive" };
+/** Devices that can get every game of a platform, not only a collection. */
+const LIBRARY = { everdrive: "Whole library" };
 const FOLDER = "folder:"; // drive list entry for a folder instead of a drive
 const $ = (id) => document.getElementById(id);
 
@@ -78,7 +80,7 @@ async function loadGames() {
   Object.assign(state, { games: null, preview: null });
   state.open.clear();
   render();
-  if (!collection || !state.collections.length) return;
+  if (!(collection || LIBRARY[state.mode]) || !state.settings.server || !state.hasToken) return;
   try {
     const games = await invoke("load_games", { mode: state.mode, collection });
     if (request !== state.request) return;
@@ -267,7 +269,7 @@ function versions(game, copy, kept) {
         h("button.link", { onclick: () => setPicks(game, []) }, "Select none"),
         game.picked && h("button.link", { onclick: () => setPicks(game, null) }, "Back to default"),
       ],
-      state.preview?.backup && game.files.some((f) => kept.has(f.id))
+      state.mode !== "everdrive" && state.preview?.backup && game.files.some((f) => kept.has(f.id))
         && h("button.link", { onclick: () => restoreDialog(game) }, "Restore a save…")),
     game.files.map(row),
     game.unusable.map((u) => h("div.version.dim", {}, u)));
@@ -303,9 +305,9 @@ function emptyText() {
   if (!state.settings.server || !state.hasToken)
     return ["Connect to your RomM server to begin.", h("br"), h("button.primary", { onclick: settingsDialog }, "Open settings")];
   if (state.error) return "";
-  if (!modeSettings().collection) return "Choose the collection to copy.";
+  if (!modeSettings().collection && !LIBRARY[state.mode]) return "Choose the collection to copy.";
   if (!state.games) return "Loading games…";
-  return state.games.length ? "No games match." : "This collection has no games.";
+  return state.games.length ? "No games match." : modeSettings().collection ? "This collection has no games." : "RomM has no games for this platform.";
 }
 
 function render() {
@@ -313,7 +315,7 @@ function render() {
   document.documentElement.dataset.mode = state.mode;
   document.querySelectorAll("[data-mode]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.mode === state.mode)));
 
-  $("collection").replaceChildren(h("option", { value: "" }, "Choose…"),
+  $("collection").replaceChildren(h("option", { value: "" }, LIBRARY[state.mode] ?? "Choose…"),
     ...state.collections.map((c) => h("option", { value: c.id }, `${c.name} (${c.rom_count})`)));
   $("collection").value = modeSettings().collection ?? "";
 
@@ -376,7 +378,7 @@ async function reviewDialog() {
     { mode: state.mode, root: state.root, delete: boxes.filter((b) => b.box.checked).map((b) => b.r.rel),
       moves: moves.filter((b) => b.box.checked).map((b) => b.m.from) }, syncResult, () => selectedVolume() && [ejectButton()]);
   dialog(`Sync to ${state.root}`, [
-    backup ? h("p", {}, "First, new and changed files on the drive are backed up to ", h("b", {}, backup), ".")
+    backup ? h("p", {}, state.mode === "everdrive" ? "First, your saves and all files that RomM does not have are backed up to " : "First, new and changed files on the drive are backed up to ", h("b", {}, backup), ".")
       : h("div.note", {}, "No backup folder is set, so saved games on the drive are not backed up. ",
           h("button.link", { onclick: settingsDialog }, "Choose one in Settings")),
     h("h3", {}, plan.copy.length ? `Copy ${plural(plan.copy.length, "file")} (${size(plan.copy_size)})` : "Nothing to copy"),
@@ -565,14 +567,14 @@ function settingsDialog() {
     };
     return h("div.row", {}, h("b", {}, EMULATOR[mode]), path, h("button", { onclick: choose }, "Choose…"), clear);
   };
-  const layoutRow = (mode, game, files) => {
+  const layoutRow = (mode, game, files, other = "Tapper") => {
     const layout = draft[mode].layout;
     const example = h("div.dim.path");
     const show = () => {
       const place = { never: files[0], always: `${game}/${files[0]}`, several: `${game}/${files[0]}` }[layout.folders];
-      const single = { never: "Tapper", always: "Tapper/Tapper", several: "Tapper" }[layout.folders] + files[0].slice(-4);
+      const single = { never: other, always: `${other}/${other}`, several: other }[layout.folders] + files[0].slice(-4);
       const letter = (name) => (layout.letters ? `${name[0]}/` : "");
-      example.textContent = `Example: ${letter(game)}${place} and ${letter("Tapper")}${single}`;
+      example.textContent = `Example: ${letter(game)}${place} and ${letter(other)}${single}`;
     };
     const select = h("select", { "aria-label": `Folders on the ${EMULATOR[mode]}`, "data-layout": mode, onchange: () => { layout.folders = select.value; show(); } },
       h("option", { value: "never" }, "Flat, no game folders"),
@@ -593,7 +595,7 @@ function settingsDialog() {
         state.collections = r.collections;
         state.hasToken = true;
         if (r.server !== state.settings.server) {
-          draft.gotek.collection = draft.pi1541.collection = null;
+          for (const m of Object.keys(EMULATOR)) draft[m].collection = null;
           covers.clear();
         }
         draft.server = r.server;
@@ -621,9 +623,10 @@ function settingsDialog() {
       h("button.link", { onclick: () => invoke("open_token_page", { server: server.value }).catch((e) => say(e, true)) }, "Open RomM's token page")),
     h("h3", {}, "Backup folders"),
     h("p.dim", {}, "Before each sync, new and changed files on the drive are copied here, so saved games are kept."),
-    backupRow("gotek"), backupRow("pi1541"),
+    Object.keys(EMULATOR).map(backupRow),
     h("h3", {}, "Folder layout"),
     layoutRow("gotek", "Lotus", ["Lotus (Disk 1 of 2).adf"]), layoutRow("pi1541", "Robocop", ["Robocop side A.d64"]),
+    layoutRow("everdrive", "Sonic", ["Sonic (W) [!].gen"], "Zoop"),
     h("p.dim", {}, "Games that are already on a drive only move if you tick them in the review."),
     h("h3", {}, "Pi1541 swap lists"),
     h("div.row", {}, h("label.row", {}, option("swap_lists"), "Make a list for games with several disks. Choose it on the Pi1541 to change disks with its buttons")),

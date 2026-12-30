@@ -1,6 +1,6 @@
 [package]
 name = "romm-floppy-sync"
-description = "Sync RomM collections to a Gotek or Pi1541"
+description = "Sync RomM games to a Gotek, Pi1541 or EverDrive"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

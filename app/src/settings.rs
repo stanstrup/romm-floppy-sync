@@ -34,6 +34,7 @@ pub struct Settings {
     pub theme: Theme,
     pub gotek: ModeSettings,
     pub pi1541: ModeSettings,
+    pub everdrive: ModeSettings,
     /// Add Amiga Test Kit to Gotek sticks.
     pub testkit: bool,
     /// Make swap lists on Pi1541 cards.
@@ -50,6 +51,7 @@ impl Default for Settings {
             theme: Theme::System,
             gotek: Default::default(),
             pi1541: Default::default(),
+            everdrive: Default::default(),
             testkit: true,
             swap_lists: true,
             updates: true,
@@ -72,6 +74,7 @@ impl Settings {
         match mode {
             Mode::Gotek => &self.gotek,
             Mode::Pi1541 => &self.pi1541,
+            Mode::Everdrive => &self.everdrive,
         }
     }
 
@@ -80,6 +83,7 @@ impl Settings {
         let mut s: Settings = data.ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
         s.gotek.layout.get_or_insert(Mode::Gotek.default_layout());
         s.pi1541.layout.get_or_insert(Mode::Pi1541.default_layout());
+        s.everdrive.layout.get_or_insert(Mode::Everdrive.default_layout());
         s
     }
 

@@ -5,11 +5,12 @@ use crate::mode::{Layout, Mode};
 use crate::names::{game_folders, suffix};
 use crate::picks::Picks;
 use crate::plan::{self, Index, Manifest, Move, Plan, Removable};
-use crate::romm::{Rom, Romm};
+use crate::romm::{sha1_hex, Rom, RomFile, Romm};
 use crate::{backup, swaplist, testkit, Job};
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -60,16 +61,26 @@ pub fn run(romm: &Romm, req: &Request, job: &Job) -> Result<Outcome> {
     if !req.root.is_dir() {
         bail!("{} is not there any more. Is the drive still connected?", req.root.display());
     }
+    let compare = || -> Result<(Index, Plan)> {
+        job.phase("Comparing");
+        let mut index = Index::scan(req.mode, req.root, req.backup)?;
+        let plan = plan::make(req.mode, req.layout, req.roms, req.picks, &mut index);
+        Ok((index, plan))
+    };
+    // Games that never change and that RomM has need no backup. A library can be many gigabytes.
+    let early = if req.mode.saves_in_games() { None } else { Some(compare()?) };
     if let Some(dest) = req.backup {
+        let leave = early.iter().flat_map(|(index, plan)| in_romm(req, index, plan).into_keys()).collect();
         job.phase("Backing up the drive");
-        out.backup = Some(backup::run(req.root, dest, job)?);
+        out.backup = Some(backup::run(req.root, dest, &leave, job)?);
     } else if !req.delete.is_empty() {
         bail!("Deleting needs a backup folder.");
     }
 
-    job.phase("Comparing");
-    let mut index = Index::scan(req.mode, req.root, req.backup)?;
-    let plan = plan::make(req.mode, req.layout, req.roms, req.picks, &mut index);
+    let (index, plan) = match early {
+        Some(e) => e,
+        None => compare()?,
+    };
     out.kept = plan.kept.len();
     let mut manifest = plan.manifest.clone();
     let result = change(romm, req, job, &plan, &index, &mut manifest, &mut out);
@@ -79,13 +90,28 @@ pub fn run(romm: &Romm, req: &Request, job: &Job) -> Result<Outcome> {
     Ok(out)
 }
 
+/// Files on the drive that RomM has now, with RomM's checksum. The sizes are the same too.
+fn in_romm(req: &Request, index: &Index, plan: &Plan) -> HashMap<String, String> {
+    let files: HashMap<i64, &RomFile> = req.roms.iter().flat_map(|r| &r.files).map(|f| (f.id, f)).collect();
+    let kept = plan.kept.iter().map(|k| (k.file_id, &k.rel));
+    let unticked = plan.removable.iter().filter_map(|r| Some((r.file_id?, &r.rel)));
+    kept.chain(unticked)
+        .filter_map(|(id, rel)| {
+            let (file, path) = (files.get(&id)?, index.from_root(rel));
+            let size = fs::metadata(join(req.root, &path)).ok()?.len();
+            (size == file.file_size_bytes).then_some((path, file.sha1()?.to_lowercase()))
+        })
+        .collect()
+}
+
 fn change(romm: &Romm, req: &Request, job: &Job, plan: &Plan, index: &Index,
           manifest: &mut Manifest, out: &mut Outcome) -> Result<()> {
     if let (Some(dest), false) = (req.backup, req.delete.is_empty()) {
         job.phase("Deleting");
+        let known = if req.mode.saves_in_games() { HashMap::new() } else { in_romm(req, index, plan) };
         // Only what the fresh comparison still calls removable.
         for r in plan.removable.iter().filter(|r| req.delete.contains(&r.rel)) {
-            if delete(req, dest, index, r, job)? {
+            if delete(req, dest, index, r, &known, job)? {
                 manifest.files.remove(&index.from_root(&r.rel));
                 out.deleted += 1;
             }
@@ -198,7 +224,7 @@ fn move_file(req: &Request, from: &str, to: &str) -> Result<()> {
         let (from, to) = (join(root, from), join(root, to));
         fs::create_dir_all(to.parent().context("no folder")?)?;
         let result = rename_new(&from, &to);
-        let games = req.mode.games_path(root);
+        let games = join(root, &req.mode.games_dir(req.root));
         remove_empty(if result.is_ok() { from.parent() } else { to.parent() }, &games);
         result
     };
@@ -210,8 +236,9 @@ fn move_file(req: &Request, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-/// Delete a file or an unpacked zip, but only if the backup has identical copies.
-fn delete(req: &Request, dest: &Path, index: &Index, r: &Removable, job: &Job) -> Result<bool> {
+/// Delete a file or an unpacked zip, but only if the backup, or RomM according to `known`, has
+/// identical copies.
+fn delete(req: &Request, dest: &Path, index: &Index, r: &Removable, known: &HashMap<String, String>, job: &Job) -> Result<bool> {
     let rel = index.from_root(&r.rel);
     let path = join(req.root, &rel);
     let files: Vec<String> = if path.is_dir() {
@@ -219,7 +246,8 @@ fn delete(req: &Request, dest: &Path, index: &Index, r: &Removable, job: &Job) -
     } else {
         vec![rel.clone()]
     };
-    if let Some(f) = files.iter().find(|f| !backup::has_identical(req.root, dest, f)) {
+    let in_romm = |f: &String| known.get(f).is_some_and(|sha1| fs::read(join(req.root, f)).is_ok_and(|d| sha1_hex(&d) == *sha1));
+    if let Some(f) = files.iter().find(|f| !in_romm(f) && !backup::has_identical(req.root, dest, f)) {
         job.warn(format!("No identical backup of {f}, so {} was kept", r.rel));
         return Ok(false);
     }
@@ -244,8 +272,8 @@ pub struct DriveCheck {
 
 pub fn check_root(mode: Mode, root: &Path, roms: &[Rom], picks: &Picks) -> DriveCheck {
     let mut out = DriveCheck::default();
-    if mode == Mode::Gotek {
-        return out;
+    if mode != Mode::Pi1541 {
+        return out; // an EverDrive makes its own system folder
     }
     let names: Vec<String> = fs::read_dir(root)
         .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect())

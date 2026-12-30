@@ -120,9 +120,47 @@ function plus(stem) {
   return [[`+${n}${letters}`, [cheats, ...extras].join(", ")]];
 }
 
+// Mega Drive: the GoodTools codes, https://datacrystal.tcrf.net/wiki/GoodTools
+
+const PLACES = { U: "the United States", J: "Japan", E: "Europe", W: "the whole world", F: "France", G: "Germany", K: "Korea", Ch: "China", S: "Spain", I: "Italy", A: "Australia" };
+const GOOD_ROUND = {
+  B: "Released in Brazil, or another country outside the United States",
+  "32X": "Needs the 32X, an add-on for the Mega Drive", Unl: "Unlicensed: made without Sega's permission", PD: "Public domain, free to copy",
+  "J-Cart": "The cartridge had two extra controller ports",
+  Prototype: "Prototype, not finished", Alpha: "Early, unfinished version", Sample: "Sample, not the full game",
+};
+const GOOD_LANGUAGES = {
+  Eng: "English", Rus: "Russian", Spa: "Spanish", Por: "Portuguese", Bra: "Brazilian Portuguese", Fre: "French", Ita: "Italian", Ger: "German", Chi: "Chinese",
+  Dut: "Dutch", Swe: "Swedish", Nor: "Norwegian", Dan: "Danish", Fin: "Finnish", Pol: "Polish", Gre: "Greek", Kor: "Korean", Jap: "Japanese",
+};
+const GOOD_FLAGS = {
+  "!": "Checked: known to be a good copy", c: "The checksum inside the game is wrong. That is how it was sold",
+  a: "Alternate: another copy of the same version, with small differences", b: "Bad dump: the copy has errors and may not work",
+  f: "Fixed: changed to work better, for example on consoles from another region", h: "Hacked: changed, for example with another intro or text",
+  o: "Overdump: the file has more data than the cartridge. It usually works", p: "Pirate version", t: "Trained: with cheats",
+};
+
+function good(tag, square) {
+  let m;
+  if (square) {
+    if ((m = /^T([+-])([A-Z][a-z]{2})[^_]*(?:_(.+))?$/.exec(tag)) && GOOD_LANGUAGES[m[2]])
+      return `Translated to ${GOOD_LANGUAGES[m[2]]}${m[3] ? ` by ${m[3].replaceAll("+", " and ")}` : ""}${m[1] === "-" ? ". There is a newer translation" : ""}`;
+    m = /^(?:[!c]$|[abfhopt](?=[\dI]))/.exec(tag);
+    return m && GOOD_FLAGS[m[0]];
+  }
+  if (Object.hasOwn(GOOD_ROUND, tag)) return GOOD_ROUND[tag];
+  if (Object.hasOwn(PLACES, tag)) return `Released in ${PLACES[tag]}`;
+  if (/^[JUE]{2,3}$/.test(tag)) return `Released in ${[...tag].map((c) => PLACES[c]).join(" and ")}`;
+  if ((m = /^M(\d+)$/.exec(tag))) return `${m[1]} languages to choose from`;
+  if ((m = /^REV0*(\d+)$/.exec(tag))) return m[1] === "0" ? "The first release" : `Revision ${m[1]}: a later release with corrections`;
+  if (/^Beta( \d+)?$/.test(tag)) return "Test version, not finished";
+}
+
 /** List [abbreviation, meaning] for a file name. Empty if nothing can be told from it. */
 export function explain(mode, name) {
   const stem = name.replace(/\.[^.]*$/, "");
+  if (mode === "everdrive")
+    return [...stem.matchAll(/\(([^()]*)\)|\[([^[\]]*)\]/g)].map(([tag, r, s]) => [tag, good(r ?? s, r === undefined)]).filter(([, text]) => text);
   const out = mode === "pi1541" ? plus(stem) : [];
   const trained = out.length > 0;
   let publisher = false; // the bracket after the year is the publisher, whatever it looks like

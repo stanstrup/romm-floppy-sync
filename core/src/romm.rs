@@ -40,6 +40,12 @@ pub struct Rom {
     pub path_cover_small: Option<String>,
     #[serde(default)]
     pub files: Vec<RomFile>,
+    /// The whole game is gone. RomM does not always say so for its files.
+    #[serde(default)]
+    pub missing_from_fs: bool,
+    /// Not known on older servers.
+    #[serde(default)]
+    pub has_notes: Option<bool>,
 }
 
 impl Rom {
@@ -64,6 +70,12 @@ pub struct Note {
     pub content: String,
     #[serde(default)]
     pub is_public: bool,
+}
+
+#[derive(Deserialize)]
+struct Platform {
+    id: i64,
+    slug: String,
 }
 
 #[derive(Deserialize)]
@@ -143,11 +155,56 @@ impl Romm {
         Ok(all)
     }
 
+    /// The games of a collection.
     pub fn roms(&self, collection: i64) -> Result<Vec<Rom>> {
+        self.pages(&format!("collection_id={collection}"))
+    }
+
+    /// All games of some platforms. Games that are gone from the server are left out.
+    pub fn library(&self, slugs: &[&str]) -> Result<Vec<Rom>> {
+        // The list of platforms needs a scope that tokens of earlier versions do not have.
+        let all = self.json::<Vec<Platform>>("/api/platforms").or_else(|_| self.find_platforms())?;
+        let ids: Vec<String> = all.iter().filter(|p| slugs.contains(&p.slug.as_str()))
+            .map(|p| format!("platform_ids={}", p.id)).collect();
+        if ids.is_empty() {
+            return Ok(vec![]); // without a filter, RomM would answer with every game it has
+        }
+        let mut roms = self.pages(&ids.join("&"))?;
+        roms.retain(|r| !r.missing_from_fs);
+        Ok(roms)
+    }
+
+    /// Find the platforms that have games: ask for a game of a platform not seen yet, until
+    /// there is none.
+    fn find_platforms(&self) -> Result<Vec<Platform>> {
+        #[derive(Deserialize)]
+        struct Game {
+            platform_id: i64,
+            platform_slug: String,
+        }
+        #[derive(Deserialize)]
+        struct Found {
+            items: Vec<Game>,
+        }
+        let mut seen: Vec<Platform> = vec![];
+        loop {
+            let not: String = seen.iter().map(|p| format!("&platform_ids={}", p.id)).collect();
+            let page: Found = self.json(&format!("/api/roms?limit=1&offset=0&platforms_logic=none{not}"))?;
+            match page.items.into_iter().next() {
+                Some(g) if seen.iter().any(|s| s.id == g.platform_id) => {
+                    bail!("The token cannot list platforms. Make one that also has the scope platforms.read.")
+                }
+                Some(g) => seen.push(Platform { id: g.platform_id, slug: g.platform_slug }),
+                None => return Ok(seen),
+            }
+        }
+    }
+
+    fn pages(&self, filter: &str) -> Result<Vec<Rom>> {
         let mut roms: Vec<Rom> = vec![];
         loop {
             let page: Page = self.json(&format!(
-                "/api/roms?collection_id={collection}&with_files=true&group_by_meta_id=false\
+                "/api/roms?{filter}&with_files=true&group_by_meta_id=false\
                  &limit=100&offset={}",
                 roms.len()
             ))?;
@@ -175,7 +232,7 @@ impl Romm {
                 s.spawn(|| loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(rom) = roms.get(i) else { break };
-                    let notes = self.notes(rom.id);
+                    let notes = if rom.has_notes == Some(false) { Ok(vec![]) } else { self.notes(rom.id) };
                     if notes.is_err() {
                         next.store(roms.len(), Ordering::Relaxed); // no point in going on
                     }

@@ -18,6 +18,8 @@ struct State {
     roms: Vec<Rom>,
     notes: Vec<(i64, i64, String, String)>, // game, note id, title, content
     broken: HashSet<i64>,
+    /// The token may list platforms.
+    platforms: bool,
 }
 
 struct Server {
@@ -97,6 +99,14 @@ fn answer(s: &mut State, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>
     let id = |i: usize| parts.get(i).and_then(|p| p.parse::<i64>().ok()).unwrap_or(0);
     let num = |key: &str| query.split('&').find_map(|q| q.strip_prefix(key)).and_then(|v| v.parse::<i64>().ok());
     match (method, parts.as_slice()) {
+        ("GET", ["platforms"]) if s.platforms => json(serde_json::json!([{"id": 3, "slug": "amiga"}, {"id": 4, "slug": "genesis"}])),
+        ("GET", ["platforms"]) => (403, vec![]),
+        // Finding platforms: the first one that is not in the list.
+        ("GET", ["roms"]) if query.contains("platforms_logic=none") => {
+            let found = [(3, "amiga"), (4, "genesis")].into_iter().find(|(i, _)| !query.contains(&format!("platform_ids={i}")));
+            json(serde_json::json!({"items": found.map(|(i, s)| serde_json::json!({"id": 9, "slug": "a game", "platform_id": i, "platform_slug": s})).as_slice(), "total": 1}))
+        }
+        ("GET", ["roms"]) if query.contains("platform_ids=") && !query.contains("platform_ids=4&") => (500, vec![]),
         ("GET", ["roms"]) => {
             let page: Vec<&Rom> = s.roms.iter().skip(num("offset=").unwrap() as usize).take(2).collect();
             json(serde_json::json!({"items": page, "total": s.roms.len()}))
@@ -230,7 +240,7 @@ fn pi1541_layout_recognises_files_by_content() {
     // Under another name, and with a save, but the original is in the backup.
     s.put("Winter A.d64", &content(&roms[2].files[0]));
     s.put("Mine.d64", b"my own");
-    job(|j| backup::run(&s.root, &s.backup, j)).unwrap();
+    job(|j| backup::run(&s.root, &s.backup, &HashSet::new(), j)).unwrap();
     s.put("Winter A.d64", b"HIGH SCORE");
     let out = s.sync(&[]).unwrap();
     assert_eq!((out.copied, out.kept), (3, 1));
@@ -560,4 +570,72 @@ fn swap_lists() {
     s.server.state.lock().unwrap().roms.remove(0);
     s.sync(&[]).unwrap();
     assert_eq!(list(&s).len(), 1);
+}
+
+#[test]
+fn everdrive_gets_the_whole_library() {
+    let sonic: &[&str] = &["Sonic (W) [!].gen", "Sonic (J) [b1].gen"];
+    let mut gone = rom(5, "B", &["B.gen"]);
+    gone.missing_from_fs = true;
+    let roms = vec![rom(1, "Sonic", sonic), rom(2, "3 Ninjas", &["3 Ninjas.gen"]), rom(3, "Doom (32X)", &["Doom.32x", "manual.pdf"]),
+                    rom(4, "Zoop", &["Zoop.gen"]), gone];
+    let s = Setup::new(Mode::Everdrive, roms);
+    for platforms in [true, false] {
+        s.server.state.lock().unwrap().platforms = platforms;
+        let ids: Vec<i64> = s.server.client().library(Mode::Everdrive.platforms()).unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(ids, [1, 2, 3, 4], "without the game that is gone");
+    }
+    assert!(s.server.client().library(&["no such platform"]).unwrap().is_empty());
+
+    s.put("MEGA/gamedata/Sonic/save.srm", b"SAVE 1");
+    s.put("MEGA/bios/mcd.bin", b"bios");
+    s.put("Homebrew/mine.bin", b"my own");
+    s.put("Elsewhere/zoop.gen", &content(&s.server.roms()[3].files[0])); // recognised by content
+    let all = ["0-9/3 Ninjas/3 Ninjas.gen", "D/Doom (32X)/Doom.32x", "Elsewhere/zoop.gen", "Homebrew/mine.bin",
+               "MEGA/bios/mcd.bin", "MEGA/gamedata/Sonic/save.srm", "S/Sonic/Sonic (J) [b1].gen", "S/Sonic/Sonic (W) [!].gen"];
+    let out = s.sync(&[]).unwrap();
+    assert_eq!((out.copied, out.kept, out.failed.len()), (4, 1, 0));
+    assert_eq!(s.on_drive(), all);
+    assert_eq!(s.plan().own, ["Homebrew/mine.bin"], "nothing in MEGA is a game");
+
+    // Saves and own files are backed up, but not the games, which RomM has.
+    s.put("MEGA/gamedata/Sonic/save.srm", b"SAVE 2");
+    let out = s.sync(&[]).unwrap();
+    assert_eq!((out.copied, out.kept), (0, 5));
+    assert_eq!(out.backup.unwrap().changed, ["MEGA/gamedata/Sonic/save.srm"]);
+    let saved = files::walk(&s.backup.join("current"), &|_| false).unwrap();
+    assert_eq!(saved, ["Homebrew/mine.bin", "MEGA/bios/mcd.bin", "MEGA/gamedata/Sonic/save.srm"]);
+}
+
+#[test]
+fn everdrive_finds_the_folder_with_games() {
+    let s = Setup::new(Mode::Everdrive, vec![rom(1, "Zoop", &["Zoop.gen"]), rom(2, "3 Ninjas", &["3 Ninjas.gen"])]);
+    s.put("MEGA/A/x.dat", b"system");
+    assert_eq!(s.games(), s.root);
+    std::fs::create_dir_all(s.root.join("My games/Z")).unwrap();
+    assert_eq!(s.games(), s.root.join("My games"));
+    let out = s.sync(&[]).unwrap();
+    assert_eq!((out.copied, out.failed.len()), (2, 0));
+    assert_eq!(s.on_drive(), ["0-9/3 Ninjas/3 Ninjas.gen", "Z/Zoop/Zoop.gen"]);
+    let p = s.plan();
+    assert_eq!((p.kept.len(), p.moves.len(), p.own.len()), (2, 0, 0));
+    std::fs::create_dir_all(s.root.join("Other/B")).unwrap();
+    assert_eq!(s.games(), s.root, "not clear which one");
+}
+
+#[test]
+fn everdrive_deletes_only_what_romm_or_the_backup_has() {
+    let names: &[&str] = &["Sonic (W).gen", "Sonic (J).gen", "Sonic (E).gen"];
+    let mut s = Setup::new(Mode::Everdrive, vec![rom(1, "Sonic", names), rom(2, "Gone", &["Gone.gen"])]);
+    s.sync(&[]).unwrap();
+    s.picks.insert(1, HashSet::from([100]));
+    s.server.state.lock().unwrap().roms.pop();
+    // Same size, so it looks like RomM's, but it is a patched game.
+    let size = s.read("S/Sonic/Sonic (E).gen").len();
+    s.put("S/Sonic/Sonic (E).gen", &vec![7; size]);
+    let out = s.sync(&["S/Sonic/Sonic (J).gen", "S/Sonic/Sonic (E).gen", "G/Gone/Gone.gen"]).unwrap();
+    assert_eq!(out.deleted, 2);
+    assert_eq!(s.on_drive(), ["S/Sonic/Sonic (E).gen", "S/Sonic/Sonic (W).gen"]);
+    let saved = files::walk(&s.backup.join("current"), &|_| false).unwrap();
+    assert_eq!(saved, ["G/Gone/Gone.gen"], "RomM does not have it any more");
 }

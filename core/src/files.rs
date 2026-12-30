@@ -27,9 +27,10 @@ pub fn is_system(name: &str) -> bool {
 /// error, because it could hide saved games. Links are not followed.
 pub fn walk(root: &Path, skip: &dyn Fn(&str) -> bool) -> Result<Vec<String>> {
     fn go(dir: &Path, prefix: &str, skip: &dyn Fn(&str) -> bool, out: &mut Vec<String>) -> Result<()> {
-        let entries = fs::read_dir(dir).with_context(|| format!("Cannot read {}", dir.display()))?;
+        let damaged = || format!("Cannot read {}. The drive may be damaged: let your system check it for errors", dir.display());
+        let entries = fs::read_dir(dir).with_context(damaged)?;
         for e in entries {
-            let e = e.with_context(|| format!("Cannot read {}", dir.display()))?;
+            let e = e.with_context(damaged)?;
             let name = e.file_name().to_string_lossy().into_owned();
             let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
             if is_system(&name) || skip(&rel) {

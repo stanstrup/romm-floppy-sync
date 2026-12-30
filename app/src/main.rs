@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-/// The games of a collection, as last read from RomM.
+/// The games of a collection or library, as last read from RomM.
 #[derive(Clone, Default)]
 struct Loaded {
     roms: Arc<Vec<Rom>>,
@@ -173,11 +173,15 @@ async fn open_token_page(app: AppHandle, server: String) -> Result<(), String> {
     .await
 }
 
+/// The games of a collection, or without one, of the whole platform.
 #[tauri::command]
-async fn load_games(app: AppHandle, mode: Mode, collection: i64) -> Result<Vec<GameView>, String> {
+async fn load_games(app: AppHandle, mode: Mode, collection: Option<i64>) -> Result<Vec<GameView>, String> {
     work(app, move |_, s| {
         let romm = s.romm()?;
-        let roms = romm.roms(collection)?;
+        let roms = match collection {
+            Some(c) => romm.roms(c)?,
+            None => romm.library(mode.platforms())?,
+        };
         let notes = romm.all_notes(&roms)?;
         let mut picks = Picks::new();
         let mut unmatched = HashMap::new();

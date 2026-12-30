@@ -1,10 +1,11 @@
 <h1><img src="app/icons/128x128.png" width="48" align="top" alt=""> RomM Floppy Sync</h1>
 
-Copies games from your [RomM](https://romm.app) collections to the drive of a floppy emulator, and
-backs up your saved games on the way. For Windows, Linux and macOS.
+Copies games from your [RomM](https://romm.app) library to the drive of a floppy emulator or flash
+cartridge, and backs up your saved games on the way. For Windows, Linux and macOS.
 
 - **Amiga:** a Gotek with [FlashFloppy](https://github.com/keirf/flashfloppy), on a USB stick
 - **C64:** a [Pi1541](https://github.com/pi1541/Pi1541), on an SD card
+- **Mega Drive:** a [Mega EverDrive](https://krikzz.com), on an SD card
 
 ![The Amiga mode, with the versions of one game opened](docs/gotek.png)
 
@@ -12,12 +13,13 @@ backs up your saved games on the way. For Windows, Linux and macOS.
   same on every computer.
 - **Sensible defaults.** For the Amiga, bad dumps, infected disks, duplicates and other languages
   start unticked, with the reason shown.
-- **Saves are safe.** Disks on the drive are never overwritten, and changed ones are backed up
+- **A collection or everything.** The EverDrive can get your whole Mega Drive and 32X library.
+- **Saves are safe.** Games on the drive are never overwritten, and changed ones are backed up
   before every sync.
 - **Light and dark.** Follows your system, or choose one in **Settings**.
 - **Restore a save.** Go back to an older version of one game from the backup.
 - **Swap lists** for the Pi1541, to change disks with its buttons.
-- **File names explained.** Click the **i** to see what `[cr QTX]`, `[a2]` or `+6D` means.
+- **File names explained.** Click the **i** to see what `[cr QTX]`, `[a2]`, `+6D` or `(REV01)` means.
 - **Your folder layout.** Flat, a folder per game, or by first letter.
 - **Your own files stay.** Games that did not come from RomM are listed and left alone.
 
@@ -29,7 +31,7 @@ backs up your saved games on the way. For Windows, Linux and macOS.
 | ![The C64 mode](docs/pi1541.png) | ![The review before a sync](docs/review.png) |
 | ![Dark theme](docs/gotek-dark.png) | ![Settings](docs/settings.png) |
 | ![Moving games to another folder layout](docs/layout.png) | ![The abbreviations in a file name explained](docs/explain.png) |
-| ![Restoring an older save of a game](docs/restore.png) | |
+| ![Restoring an older save of a game](docs/restore.png) | ![The Mega Drive mode](docs/everdrive.png) |
 
 The games in the screenshots are invented.
 </details>
@@ -52,13 +54,14 @@ The warnings on Windows and macOS appear because the app is not signed.
 1. In RomM, open **Client API tokens** and make a token with the scopes `roms.read`,
    `collections.read` and `roms.user.write`. The last one is only used to save your picks.
 2. Start the app, open **Settings**, and fill in the address of your server and the token.
-3. Choose a backup folder for each emulator you use.
+3. Choose a backup folder for each device you use.
 
 The token is kept in your system's password store.
 
 ## Sync
 
-1. Choose **Amiga** or **C64**, a collection and your drive.
+1. Choose **Amiga**, **C64** or **Mega Drive**, a collection and your drive. For the Mega Drive you can
+   leave it at **Whole library**.
 2. Open a game to change which versions to copy.
 3. Choose **Review and sync**. You see everything that will happen before it starts.
 4. Choose **Eject drive** when it is done, and unplug it.
@@ -68,8 +71,8 @@ If it is interrupted, sync again: it continues where it stopped.
 
 ### Picks
 
-Your picks are saved as a private note on the game in RomM, titled `gotek` or `pi1541`, with one file
-name per line. You can also write the note by hand, and use `*` and `?`:
+Your picks are saved as a private note on the game in RomM, titled `gotek`, `pi1541` or
+`everdrive`, with one file name per line. You can also write the note by hand, and use `*` and `?`:
 
 ```
 *.d64
@@ -88,7 +91,7 @@ Choose in **Settings** how games are arranged on each drive:
 | A folder for games with several files | `Tapper.d64` | `Robocop/Robocop side A.d64` |
 
 **Group by first letter** works with all three, as in `T/Tapper.d64`. Games that start with anything
-but A to Z go in `#`.
+but A to Z go in `#`, or in `0-9` on an EverDrive.
 
 - Without a folder, a file with a name like `Disk1.d64` also gets the name of the game.
 - An unpacked `.zip` is always a folder.
@@ -99,7 +102,7 @@ again. To move them, tick them in the review. They are moved in the backup too.
 ### Deleting
 
 Versions you untick and games you remove from the collection stay on the drive until you tick them
-under **No longer needed** in the review. They are only deleted if the backup has an identical copy.
+under **No longer needed** in the review. They are only deleted if the backup has an identical copy, or for an EverDrive, if RomM has.
 
 The app keeps a list of the files it knows in `.romm-floppy-sync.json` on the drive. Without that
 file, games that have left the collection count as your own.
@@ -115,16 +118,17 @@ the backup first, so you can change back.
 To restore everything to an empty
 drive, use **Drive tools > Copy files** and choose the folder `current`.
 
-## The two modes
+## The modes
 
-| | Gotek | Pi1541 |
-|---|---|---|
-| Games go in | The root of the drive | `1541/games` |
-| Default layout | A folder for every game | A folder for games with several files |
-| Copied | `.adf`, `.hfe`, `.img` and other images FlashFloppy reads | `.d64`, `.g64`, `.nib`, `.nbz`, `.t64`, `.d81`, `.prg` |
-| Unpacked | `.adz`, `.zip` | |
-| Not supported | `.dms`, `.ipf`, `.7z`, `.rar`, `.lha`, … | `.crt`, `.tap`, `.d71`, archives |
-| Also added if missing | `FF.CFG`, [Amiga Test Kit](https://github.com/keirf/amiga-stuff) (optional) | |
+| | Gotek | Pi1541 | EverDrive |
+|---|---|---|---|
+| Games go in | The root of the drive | `1541/games` | The root, or the folder that has your letter folders |
+| Default layout | A folder for every game | A folder for games with several files | A folder for every game, by first letter |
+| Ticked by default | The best versions | All | All |
+| Copied | `.adf`, `.hfe`, `.img` and other images FlashFloppy reads | `.d64`, `.g64`, `.nib`, `.nbz`, `.t64`, `.d81`, `.prg` | `.gen`, `.md`, `.bin`, `.smd`, `.rom`, `.32x`, `.sms`, `.sg`, `.gg` |
+| Unpacked | `.adz`, `.zip` | | |
+| Not supported | `.dms`, `.ipf`, `.7z`, `.rar`, `.lha`, … | `.crt`, `.tap`, `.d71`, archives | Archives |
+| Also added if missing | `FF.CFG`, [Amiga Test Kit](https://github.com/keirf/amiga-stuff) (optional) | | |
 
 **Swap lists:** for games with several `.d64`, `.g64`, `.nib` or `.nbz` disks, the app makes a `.lst` file
 next to them, such as `Robocop.lst`. Choose it on the Pi1541 to put in all disks at once, and change
@@ -133,6 +137,11 @@ made or changed yourself are left alone. You can turn this off in **Settings**.
 
 **Pi1541:** the card needs the Pi1541 files first. **Drive tools > Copy files** can copy them from a
 working card or a backup. For `.d81` disks, the card also needs a 1581 ROM.
+
+**EverDrive:** saves are in the cartridge's own `MEGA` folder, which is backed up but never changed. Games
+that RomM has are not backed up, because the cartridge never writes to them. To get a save back, copy
+it from the backup yourself. If you turn off **Group by first letter**, note that the EverDrive only
+sorts folders of up to 800 files.
 
 <details>
 <summary>How Amiga versions are chosen by default</summary>
@@ -151,11 +160,11 @@ it is ticked too, so look for `[b]` and `[v …]` in the name.
 
 ## Format a drive
 
-**Drive tools > Format** makes a USB stick or SD card FAT32, which both emulators need.
+**Drive tools > Format** makes a USB stick or SD card FAT32, which all three devices can read.
 **This erases the whole drive.** To protect you, the app:
 
 - only lists removable drives, never one your system runs from
-- refuses if it finds disk images on the drive, because they may hold saved games
+- refuses if it finds games on the drive, because they may hold saved games
 - refuses drives over 256 GB, unless they are empty
 - asks you to type the name of the drive
 
@@ -168,6 +177,7 @@ The new partition is at most 32 GB. On Linux, formatting needs `pkexec`, `sfdisk
 | The token was rejected, or lacks a scope | Make a new token with all three scopes. |
 | The drive is not in the list | Choose **Refresh**. On Linux, open it in your file manager first. |
 | The stick uses 2048-byte sectors | FlashFloppy cannot read it. Use another stick. |
+| Cannot read a folder, the drive may be damaged | Copy off what you need, then let your system check it for errors. If it happens again, replace it. |
 | The backup folder is not available | Connect the network drive, or choose another folder. |
 | `checksum mismatch` | The download was damaged and not kept. Sync again. |
 | The Gotek shows no games | Check that it runs FlashFloppy and the stick is FAT32. |
@@ -202,4 +212,4 @@ cargo build -p romm-floppy-sync && node tests/ui/run.mjs    # interface test, Wi
 
 ## Licence
 
-[MIT](LICENSE). Not affiliated with RomM, FlashFloppy or Pi1541. The app contains no games.
+[MIT](LICENSE). Not affiliated with RomM, FlashFloppy, Pi1541 or Krikzz. The app contains no games.

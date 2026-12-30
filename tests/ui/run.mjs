@@ -9,7 +9,7 @@ import { startMock } from "./mock-romm.mjs";
 
 const repo = path.resolve(import.meta.dirname, "../..");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rfs-ui-"));
-const dirs = Object.fromEntries(["config", "gotek", "pi1541", "web"].map((d) => [d, path.join(tmp, d)]));
+const dirs = Object.fromEntries(["config", "gotek", "pi1541", "everdrive", "web"].map((d) => [d, path.join(tmp, d)]));
 Object.values(dirs).forEach((d) => fs.mkdirSync(d));
 const mock = await startMock();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -28,9 +28,10 @@ function letterFor(dir) {
   }
   throw new Error("no free drive letter");
 }
-const [stick, card] = [letterFor(dirs.gotek), letterFor(dirs.pi1541)];
+const [stick, card, cart] = [letterFor(dirs.gotek), letterFor(dirs.pi1541), letterFor(dirs.everdrive)];
 fs.mkdirSync(path.join(tmp, "nas/Amiga backup"), { recursive: true });
 fs.mkdirSync(path.join(tmp, "nas/C64 backup"));
+fs.mkdirSync(path.join(tmp, "nas/Mega Drive backup"));
 const nas = letterFor(path.join(tmp, "nas"));
 
 // A card with boot files, an own file, and a disk under another name.
@@ -44,7 +45,17 @@ fs.writeFileSync(path.join(dirs.config, "settings.json"), JSON.stringify({
   server: mock.url, last_mode: "gotek", testkit: false,
   gotek: { collection: 1, backup: `${nas}:\\Amiga backup`, folder: `${stick}:\\` },
   pi1541: { collection: 2, backup: `${nas}:\\C64 backup`, folder: `${card}:\\` },
+  everdrive: { backup: `${nas}:\\Mega Drive backup`, folder: `${cart}:\\` },
 }));
+
+// An EverDrive with a save and one game.
+const everdrive = (rel, data) => {
+  const to = path.join(dirs.everdrive, rel);
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  fs.writeFileSync(to, data);
+};
+everdrive("MEGA/gamedata/Comet Pilot.srm", "SAVE");
+everdrive("I/Iron Orchard/Iron Orchard (UE) [!].gen", mock.content(file("Iron Orchard (UE) [!].gen")));
 
 // UI_TEST_PORT: the app was built with this debugging port, see .github/workflows/build.yml.
 const port = Number(process.env.UI_TEST_PORT) || 9300 + Math.floor(Math.random() * 500);
@@ -101,7 +112,7 @@ try {
   };
   await new Promise((r) => (ws.onopen = r));
   await cdp("Runtime.enable"); await cdp("Log.enable");
-  await cdp("Emulation.setDeviceMetricsOverride", { width: 1080, height: 760, deviceScaleFactor: 1.5, mobile: false });
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 1180, height: 780, deviceScaleFactor: 1.5, mobile: false });
   await theme("light");
 
   console.log("gotek: games and defaults");
@@ -237,6 +248,26 @@ try {
   assert.equal(fs.readFileSync(path.join(dirs.pi1541, "1541/games/Marble Post/Marble Post.lst"), "utf8"),
     "Marble Post side A.d64\r\nMarble Post side B.d64\r\n\0");
   await click("Close", `document.querySelector("dialog")`);
+
+  console.log("everdrive: the whole library");
+  await click("Mega Drive");
+  await until(`document.querySelectorAll(".game").length === 5 && !document.getElementById("refresh").disabled`);
+  assert.equal(await js(`return document.getElementById("collection").selectedOptions[0].textContent`), "Whole library");
+  await choose("drive", `${cart}:\\`);
+  await ready();
+  assert.match(await text("#summary"), /^9 files to copy .* 1 already on the drive$/);
+  assert.equal(await text("#notices"), "");
+  await openGame("Comet Pilot");
+  assert.deepEqual(await ticks(), [true, true, true], "every version by default");
+  await shot("everdrive");
+  await click("Review and sync"); await until(`document.querySelector("dialog[open] h2")?.textContent.startsWith("Sync to")`);
+  await click("Back up and sync");
+  await until(`document.querySelector("dialog h2").textContent === "Done"`);
+  assert.match(await text("dialog"), /Copied 9, kept 1\.[^]*Backup: 1 new, 0 changed/);
+  assert.deepEqual(fs.readdirSync(dirs.everdrive).filter((n) => !n.startsWith(".")).sort(), ["0-9", "C", "I", "MEGA", "T", "V"]);
+  assert.ok(fs.existsSync(path.join(dirs.everdrive, "T/Turbo Tapir (32X)/Turbo Tapir (32X) (JU) [!].32x")));
+  await click("Close", `document.querySelector("dialog")`);
+  await ready();
 
   console.log("theme");
   const background = () => js(`return getComputedStyle(document.body).backgroundColor`);

@@ -19,7 +19,7 @@ pub fn playable(mode: Mode, rom: &Rom) -> Vec<&RomFile> {
     let mut files: Vec<&RomFile> = rom
         .files
         .iter()
-        .filter(|f| !f.missing_from_fs && mode.is_playable(&suffix(&f.file_name)))
+        .filter(|f| !rom.missing_from_fs && !f.missing_from_fs && mode.is_playable(&suffix(&f.file_name)))
         .collect();
     files.sort_by_key(|f| f.id);
     files
@@ -27,8 +27,8 @@ pub fn playable(mode: Mode, rom: &Rom) -> Vec<&RomFile> {
 
 /// Files that start unticked, with the reason.
 pub fn left_out(mode: Mode, rom: &Rom) -> HashMap<i64, &'static str> {
-    if mode == Mode::Pi1541 {
-        return HashMap::new(); // C64 names do not follow TOSEC
+    if mode != Mode::Gotek {
+        return HashMap::new(); // only Amiga names follow TOSEC
     }
     let (foreign, wanted): (Vec<_>, Vec<_>) =
         playable(mode, rom).into_iter().partition(|f| is_foreign(&f.file_name));
@@ -144,7 +144,7 @@ pub fn view(mode: Mode, rom: &Rom, picks: &Picks, unmatched: &[String]) -> GameV
         let ext = suffix(&f.file_name);
         if mode.unsupported().contains(&ext.as_str()) {
             unusable.push(format!("{} ({} cannot load {ext} files)", f.file_name, mode.emulator()));
-        } else if f.missing_from_fs && mode.is_playable(&ext) {
+        } else if (rom.missing_from_fs || f.missing_from_fs) && mode.is_playable(&ext) {
             unusable.push(format!("{} (missing on the RomM server)", f.file_name));
         }
     }

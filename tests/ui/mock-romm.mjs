@@ -26,6 +26,16 @@ const GAMES = {
   ]],
 };
 
+// The Mega Drive library, which is not in a collection.
+const PLATFORM = { id: 4, slug: "genesis" };
+GAMES.library = ["", [
+  ["16 Lanterns", [" (Unl) [!]"], "gen", "#b5838d"],
+  ["Comet Pilot", [" (W) (REV00) [!]", " (W) (REV01) [!]", " (J) [T+Eng_Ada]"], "gen", "#003049"],
+  ["Iron Orchard", [" (UE) [!]", " (J) [!]", " (Beta)"], "gen", "#588157"],
+  ["Turbo Tapir (32X)", [" (JU) [!]"], "32x", "#9d0208"],
+  ["Velvet Vandals", [" (E) (M3) [c][!]", " (U) [p1][!]"], "gen", "#6a4c93"],
+]];
+
 const content = (f) => Buffer.alloc(f.file_size_bytes, `${f.file_name}|`);
 const roms = {};
 let id = 0;
@@ -35,7 +45,7 @@ for (const [c, [, games]] of Object.entries(GAMES))
     rom.files = files.map((v, i) => {
       const e = v.endsWith("_81") ? "d81" : ext;
       const f = { id: id * 100 + i, file_name: `${name}${v.startsWith("(") ? " " : ""}${v.replace("_81", "")}.${e}`, missing_from_fs: false,
-        file_size_bytes: { adf: 901120, d64: 174848, d81: 819200, crt: 65616 }[e] };
+        file_size_bytes: { adf: 901120, d64: 174848, d81: 819200, crt: 65616, gen: 524288, "32x": 1048576 }[e] };
       f.sha1_hash = createHash("sha1").update(content(f)).digest("hex");
       return f;
     });
@@ -66,7 +76,7 @@ function png(hex) {
 }
 
 export function startMock() {
-  const mock = { notes: [], failNotes: false, content, all };
+  const mock = { notes: [], failNotes: false, oldToken: true, content, all };
   const server = http.createServer(async (req, res) => {
     let body = "";
     for await (const part of req) body += part;
@@ -77,9 +87,13 @@ export function startMock() {
     if (parts[0] === "releases") return send(200, [{ tag_name: "v99.1.0" }]);
     if (req.headers.authorization !== "Bearer demo") return send(401, {});
     const [, what, rom, sub, noteId] = parts;
-    if (what === "collections") return send(200, Object.entries(GAMES).map(([i, [name, g]]) => ({ id: +i, name, rom_count: g.length })));
+    if (what === "collections") return send(200, Object.entries(GAMES).filter(([i]) => i !== "library").map(([i, [name, g]]) => ({ id: +i, name, rom_count: g.length })));
+    if (what === "platforms") return mock.oldToken ? send(403, {}) : send(200, [PLATFORM]);
     if (what === "roms" && !rom) {
-      const items = roms[url.searchParams.get("collection_id")];
+      const ids = url.searchParams.getAll("platform_ids");
+      if (url.searchParams.get("platforms_logic") === "none")
+        return send(200, { items: ids.length ? [] : [{ ...roms.library[0], platform_id: PLATFORM.id, platform_slug: PLATFORM.slug }], total: 0 });
+      const items = roms[ids.includes("4") ? "library" : url.searchParams.get("collection_id")];
       return send(200, { items: items.slice(+url.searchParams.get("offset")), total: items.length });
     }
     if (sub === "content") return send(200, content(all.flatMap((r) => r.files).find((f) => f.id === +url.searchParams.get("file_ids"))));

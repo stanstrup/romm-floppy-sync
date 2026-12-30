@@ -34,6 +34,18 @@ test("C64 letters", () => {
   assert.deepEqual(c64("Zynaps +.d64"), { "+": "Has a cheat, often endless lives" });
 });
 
+test("Mega Drive codes", () => {
+  const md = (name) => Object.fromEntries(explain("everdrive", name));
+  assert.deepEqual(md("Doom (32X) (JU) (REV01) [!].32x"), {
+    "(32X)": "Needs the 32X, an add-on for the Mega Drive", "(JU)": "Released in Japan and the United States",
+    "(REV01)": "Revision 1: a later release with corrections", "[!]": "Checked: known to be a good copy",
+  });
+  assert.equal(md("G (J) [T-Eng_DeJap+Demiforce].gen")["[T-Eng_DeJap+Demiforce]"], "Translated to English by DeJap and Demiforce. There is a newer translation");
+  assert.equal(md("G (J) [T+Por1.1_TRAP].gen")["[T+Por1.1_TRAP]"], "Translated to Portuguese by TRAP");
+  assert.match(md("G (W) [f1+2C].gen")["[f1+2C]"], /^Fixed/);
+  assert.deepEqual(md("G (Vol 1) (Sep 01) [odd] (1).gen"), {});
+});
+
 test("nothing to explain", () => {
   for (const name of ["Disk1+2.d64", "Side1+2.d64", "Disk 1+2.d64", "Disk2+Cheats.d64", "IK+.d64", "Tapper.d64", "Batman + Robin.d64", "Lotus (1990)(Gremlin)(Disk 1 of 2).adf"])
     assert.deepEqual([c64(name), amiga(name)], [{}, {}], name);

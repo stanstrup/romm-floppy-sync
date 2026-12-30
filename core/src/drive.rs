@@ -71,7 +71,9 @@ pub fn check(mode: Mode, drive: &Drive, volume: &Volume) -> (Vec<String>, Vec<St
             "This stick uses {}-byte sectors, and FlashFloppy can only read 512. Formatting cannot \
              change that, so use another stick.", drive.sector));
     }
-    if volume.fs != "FAT32" {
+    if mode == Mode::Everdrive && volume.fs.eq_ignore_ascii_case("exFAT") && !volume.root.is_empty() {
+        warnings.push("The card is exFAT. Some EverDrives can only read FAT32.".into());
+    } else if volume.fs != "FAT32" {
         let is = if volume.fs.is_empty() { "not formatted" } else { &volume.fs };
         problems.push(format!("The drive is {is}, but {} needs FAT32.", mode.emulator()));
     } else if volume.root.is_empty() {
@@ -101,11 +103,12 @@ pub fn check_format(drive: &Drive) -> Result<Vec<String>> {
         };
         let image = files.iter().find(|f| {
             let ext = suffix(f);
-            // .img is also what a Pi1541's own kernel is called.
-            ext != ".img" && [Mode::Gotek, Mode::Pi1541].iter().any(|m| m.is_playable(&ext) && ext != ".zip")
+            // Many other files have these names too, such as a Pi1541's own kernel.
+            let vague = [".img", ".zip", ".bin", ".md", ".rom"].contains(&ext.as_str());
+            !vague && Mode::ALL.iter().any(|m| m.is_playable(&ext))
         });
         if let Some(image) = image {
-            bail!("{} has disk images ({image}), which may hold saved games. Back them up and delete \
+            bail!("{} has games ({image}), which may hold saved games. Back them up and delete \
                    them first.", v.root);
         }
         if drive.size > MAX_FORMAT_SIZE && !files.is_empty() {
