@@ -602,6 +602,7 @@ function settingsDialog() {
       draft.testkit = testkit.checked;
       await invoke("save_settings", { settings: draft });
       state.settings = draft;
+      showTheme(draft.theme);
       state.error = "";
       warning ? showError("Settings", warning) : closeDialog();
       await reload();
