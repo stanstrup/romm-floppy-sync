@@ -1,0 +1,370 @@
+//! Whole syncs against a small fake RomM server.
+
+use floppy_core::mode::Mode;
+use floppy_core::picks::{self, Picks};
+use floppy_core::plan::{self, Index, Plan};
+use floppy_core::romm::{sha1_hex, Note, Rom, RomFile, Romm};
+use floppy_core::sync::{self, Outcome, Request};
+use floppy_core::{backup, files, Job};
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct State {
+    roms: Vec<Rom>,
+    notes: Vec<(i64, i64, String, String)>, // game, note id, title, content
+    broken: HashSet<i64>,
+}
+
+struct Server {
+    url: String,
+    state: Arc<Mutex<State>>,
+}
+
+fn content(file: &RomFile) -> Vec<u8> {
+    format!("contents of {}", file.file_name).into_bytes()
+}
+
+fn rom(id: i64, fs_name: &str, names: &[&str]) -> Rom {
+    let files = names.iter().enumerate().map(|(i, n)| {
+        let mut f = RomFile { id: id * 100 + i as i64, file_name: n.to_string(), ..Default::default() };
+        f.file_size_bytes = content(&f).len() as u64;
+        f.sha1_hash = Some(sha1_hex(&content(&f)));
+        f
+    });
+    Rom { id, fs_name: fs_name.into(), files: files.collect(), ..Default::default() }
+}
+
+impl Server {
+    fn start(roms: Vec<Rom>) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(State { roms, ..Default::default() }));
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, shared) = (stream.unwrap(), shared.clone());
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    let (mut len, mut auth) = (0, false);
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                            break;
+                        }
+                        let h = h.trim().to_lowercase();
+                        if let Some(n) = h.strip_prefix("content-length:") {
+                            len = n.trim().parse().unwrap();
+                        }
+                        auth |= h == "authorization: bearer secret";
+                    }
+                    let mut body = vec![0; len];
+                    r.read_exact(&mut body).unwrap();
+                    let mut parts = line.split(' ');
+                    let (method, path) = (parts.next().unwrap(), parts.next().unwrap_or("/"));
+                    let (code, out) = if auth {
+                        answer(&mut shared.lock().unwrap(), method, path, &body)
+                    } else {
+                        (401, vec![])
+                    };
+                    let head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len());
+                    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&out));
+                });
+            }
+        });
+        Server { url, state }
+    }
+
+    fn client(&self) -> Romm {
+        Romm::new(&self.url, "secret")
+    }
+
+    fn roms(&self) -> Vec<Rom> {
+        self.client().roms(1).unwrap()
+    }
+}
+
+fn answer(s: &mut State, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let parts: Vec<&str> = path.trim_start_matches("/api/").split('/').collect();
+    let json = |v: serde_json::Value| (200, v.to_string().into_bytes());
+    let id = |i: usize| parts.get(i).and_then(|p| p.parse::<i64>().ok()).unwrap_or(0);
+    let num = |key: &str| query.split('&').find_map(|q| q.strip_prefix(key)).and_then(|v| v.parse::<i64>().ok());
+    match (method, parts.as_slice()) {
+        ("GET", ["roms"]) => {
+            let page: Vec<&Rom> = s.roms.iter().skip(num("offset=").unwrap() as usize).take(2).collect();
+            json(serde_json::json!({"items": page, "total": s.roms.len()}))
+        }
+        ("GET", ["roms", _, "notes"]) => {
+            let mine = s.notes.iter().filter(|n| n.0 == id(1));
+            json(mine.map(|n| serde_json::json!({"id": n.1, "title": n.2, "content": n.3, "is_public": false})).collect())
+        }
+        ("POST", ["roms", _, "notes"]) => {
+            let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let next = s.notes.iter().map(|n| n.1).max().unwrap_or(0) + 1;
+            s.notes.push((id(1), next, v["title"].as_str().unwrap().into(), v["content"].as_str().unwrap().into()));
+            json(v)
+        }
+        ("PUT", ["roms", _, "notes", _]) => {
+            let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+            s.notes.iter_mut().find(|n| n.1 == id(3)).unwrap().3 = v["content"].as_str().unwrap().into();
+            json(v)
+        }
+        ("DELETE", ["roms", _, "notes", _]) => {
+            s.notes.retain(|n| n.1 != id(3));
+            json(serde_json::json!({}))
+        }
+        ("GET", ["roms", _, "content", _]) => {
+            let file = s.roms.iter().flat_map(|r| &r.files).find(|f| Some(f.id) == num("file_ids=")).unwrap();
+            let mut data = content(file);
+            if s.broken.contains(&file.id) {
+                data[0] ^= 1;
+            }
+            (200, data)
+        }
+        _ => (404, vec![]),
+    }
+}
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    backup: PathBuf,
+    server: Server,
+    mode: Mode,
+    picks: Picks,
+}
+
+impl Setup {
+    fn new(mode: Mode, roms: Vec<Rom>) -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, backup) = (dir.path().join("drive"), dir.path().join("backup"));
+        std::fs::create_dir_all(mode.games_path(&root)).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        Setup { _dir: dir, root, backup, server: Server::start(roms), mode, picks: Picks::new() }
+    }
+
+    fn sync(&self, delete: &[&str]) -> anyhow::Result<Outcome> {
+        let delete: Vec<String> = delete.iter().map(|s| s.to_string()).collect();
+        let req = Request {
+            mode: self.mode, root: &self.root, backup: Some(&self.backup), roms: &self.server.roms(),
+            picks: &self.picks, delete: &delete, testkit: false,
+        };
+        job(|job| sync::run(&self.server.client(), &req, job))
+    }
+
+    fn plan(&self) -> Plan {
+        let mut index = Index::scan(self.mode, &self.root, Some(&self.backup)).unwrap();
+        plan::make(self.mode, &self.server.roms(), &self.picks, &mut index)
+    }
+
+    fn games(&self) -> PathBuf {
+        self.mode.games_path(&self.root)
+    }
+
+    fn on_drive(&self) -> Vec<String> {
+        let mut all = files::walk(&self.games(), &|r| r == files::MANIFEST || r == "FF.CFG").unwrap();
+        all.sort();
+        all
+    }
+
+    fn put(&self, rel: &str, data: &[u8]) {
+        let path = files::join(&self.games(), rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    }
+
+    fn read(&self, rel: &str) -> Vec<u8> {
+        std::fs::read(files::join(&self.games(), rel)).unwrap()
+    }
+}
+
+fn job<T>(f: impl FnOnce(&Job) -> T) -> T {
+    f(&Job { report: &|_| (), cancel: &AtomicBool::new(false) })
+}
+
+fn removable(p: &Plan) -> Vec<&str> {
+    p.removable.iter().map(|r| r.rel.as_str()).collect()
+}
+
+const TURRICAN: &[&str] = &["Turrican (Disk 1 of 1)[cr A].adf", "Turrican (Disk 1 of 1)[cr A][b].adf", "readme.txt"];
+
+#[test]
+fn gotek_copies_once_and_keeps_saves() {
+    let s = Setup::new(Mode::Gotek, vec![rom(1, "Turrican", TURRICAN), rom(2, "Lotus.adf", &["Lotus.adf"]), rom(3, "Zool", &["Zool.adf"])]);
+    let out = s.sync(&[]).unwrap();
+    assert_eq!((out.copied, out.failed.len()), (3, 0));
+    assert_eq!(s.on_drive(), ["Lotus/Lotus.adf", "Turrican/Turrican (Disk 1 of 1)[cr A].adf", "Zool/Zool.adf"]);
+    assert!(s.root.join("FF.CFG").exists());
+
+    s.put("Lotus/Lotus.adf", b"SAVED GAME");
+    let out = s.sync(&[]).unwrap();
+    assert_eq!((out.copied, out.kept), (0, 3));
+    assert_eq!(s.read("Lotus/Lotus.adf"), b"SAVED GAME");
+    // It was in no backup yet, so it is new there. The next change keeps the old version.
+    assert_eq!(out.backup.unwrap().new, 4); // with FF.CFG
+    s.put("Lotus/Lotus.adf", b"SAVED AGAIN");
+    assert_eq!(s.sync(&[]).unwrap().backup.unwrap().changed, ["Lotus/Lotus.adf"]);
+    assert_eq!(std::fs::read(s.backup.join("current/Lotus/Lotus.adf")).unwrap(), b"SAVED AGAIN");
+    let older = files::walk(&s.backup.join("older"), &|_| false).unwrap();
+    assert_eq!(older.len(), 1);
+    assert_eq!(std::fs::read(files::join(&s.backup.join("older"), &older[0])).unwrap(), b"SAVED GAME");
+}
+
+#[test]
+fn pi1541_layout_recognises_files_by_content() {
+    let roms = vec![rom(1, "Tapper.d64", &["Tapper.d64"]), rom(2, "Stix", &["Disk1.d64", "Stix.crt"]),
+                    rom(3, "Winter Games", &["Winter (track 1).d64", "Winter (track 2).d64"])];
+    let s = Setup::new(Mode::Pi1541, roms.clone());
+    // Under another name, and with a save, but the original is in the backup.
+    s.put("Winter A.d64", &content(&roms[2].files[0]));
+    s.put("Mine.d64", b"my own");
+    job(|j| backup::run(&s.root, &s.backup, j)).unwrap();
+    s.put("Winter A.d64", b"HIGH SCORE");
+    let out = s.sync(&[]).unwrap();
+    assert_eq!((out.copied, out.kept), (3, 1));
+    assert_eq!(s.on_drive(), ["Mine.d64", "Stix.d64", "Tapper.d64", "Winter A.d64", "Winter Games/Winter (track 2).d64"]);
+    assert_eq!(s.read("Winter A.d64"), b"HIGH SCORE");
+    assert_eq!(s.plan().own, ["Mine.d64"]);
+}
+
+#[test]
+fn name_match_before_first_backup() {
+    let s = Setup::new(Mode::Pi1541, vec![rom(1, "Tapper", &["Tapper v1.d64", "Tapper v2.d64"])]);
+    let size = content(&s.server.roms()[0].files[0]).len();
+    s.put("Tapper v1.d64", &vec![7; size]); // a save from before the first backup
+    s.put("other/Tapper v2.d64", b"another size");
+    let p = s.plan();
+    assert_eq!(p.kept.iter().map(|k| k.rel.as_str()).collect::<Vec<_>>(), ["Tapper v1.d64"]);
+    assert_eq!(p.copy.len(), 1);
+    assert_eq!(p.own, ["other/Tapper v2.d64"]);
+}
+
+#[test]
+fn unticked_and_removed_games_are_only_deleted_on_request() {
+    for mode in [Mode::Gotek, Mode::Pi1541] {
+        let ext = if mode == Mode::Gotek { "adf" } else { "d64" };
+        let names = [format!("Robo A.{ext}"), format!("Robo B.{ext}")];
+        let mut s = Setup::new(mode, vec![rom(1, "Robo", &[&names[0], &names[1]]), rom(2, "Gone", &[&format!("Gone.{ext}")])]);
+        s.put("Mine/mine.d81", b"my own");
+        s.sync(&[]).unwrap();
+        s.picks.insert(1, HashSet::from([100]));
+        s.server.state.lock().unwrap().roms.pop();
+        let p = s.plan();
+        let gone = if mode == Mode::Gotek { "Gone/Gone.adf" } else { "Gone.d64" };
+        let unticked = format!("Robo/Robo B.{ext}");
+        assert_eq!(removable(&p), [unticked.as_str(), gone]);
+        assert_eq!((p.copy.len(), p.own.as_slice()), (0, &["Mine/mine.d81".to_string()][..]));
+
+        assert_eq!(s.sync(&[]).unwrap().deleted, 0);
+        assert_eq!(s.on_drive().len(), 4);
+        // Own files and ticked games cannot be deleted, even if asked for.
+        let out = s.sync(&[gone, "Mine/mine.d81", &format!("Robo/Robo A.{ext}")]).unwrap();
+        assert_eq!(out.deleted, 1);
+        assert_eq!(removable(&s.plan()), [unticked.as_str()]);
+        s.sync(&[&unticked]).unwrap();
+        assert_eq!(s.on_drive(), ["Mine/mine.d81".to_string(), format!("Robo/Robo A.{ext}")]);
+        assert!(!s.games().join("Gone").exists(), "empty folders go too");
+        // Ticking it again brings it back.
+        s.picks.clear();
+        assert_eq!(s.sync(&[]).unwrap().copied, 1);
+    }
+}
+
+#[test]
+fn empty_collection_removes_nothing() {
+    let s = Setup::new(Mode::Gotek, vec![rom(1, "A", &["A.adf"])]);
+    s.sync(&[]).unwrap();
+    s.server.state.lock().unwrap().roms.clear();
+    assert!(s.plan().removable.is_empty());
+    assert_eq!(s.sync(&["A/A.adf"]).unwrap().deleted, 0);
+    // And the drive still knows where the file came from.
+    s.server.state.lock().unwrap().roms.push(rom(2, "B", &["B.adf"]));
+    assert_eq!(removable(&s.plan()), ["A/A.adf"]);
+}
+
+#[test]
+fn damaged_downloads_are_not_kept() {
+    let s = Setup::new(Mode::Gotek, vec![rom(1, "A", &["A.adf"]), rom(2, "B", &["B.adf"])]);
+    s.server.state.lock().unwrap().broken.insert(100);
+    let out = s.sync(&[]).unwrap();
+    assert_eq!((out.copied, out.failed.len()), (1, 1));
+    assert_eq!(s.on_drive(), ["B/B.adf"]);
+    s.server.state.lock().unwrap().broken.clear();
+    assert_eq!(s.sync(&[]).unwrap().copied, 1);
+}
+
+#[test]
+fn stops_without_a_safe_backup() {
+    let mut s = Setup::new(Mode::Gotek, vec![rom(1, "A", &["A.adf"])]);
+    let good = s.backup.clone();
+    s.backup = good.join("nas not connected");
+    assert!(s.sync(&[]).unwrap_err().to_string().contains("not available"));
+    s.backup = s.root.join("inside");
+    std::fs::create_dir(&s.backup).unwrap();
+    assert!(s.sync(&[]).unwrap_err().to_string().contains("inside each other"));
+    std::fs::remove_dir(&s.backup).unwrap();
+    assert!(s.on_drive().is_empty());
+}
+
+#[test]
+fn cancelling_stops_the_sync() {
+    let s = Setup::new(Mode::Gotek, vec![rom(1, "A", &["A.adf"])]);
+    let req = Request { mode: s.mode, root: &s.root, backup: None, roms: &s.server.roms(), picks: &s.picks, delete: &[], testkit: false };
+    let job = Job { report: &|_| (), cancel: &AtomicBool::new(true) };
+    assert!(sync::run(&s.server.client(), &req, &job).unwrap_err().to_string().starts_with("Cancelled"));
+    assert!(s.on_drive().is_empty());
+}
+
+#[test]
+fn picks_are_kept_in_notes() {
+    let s = Setup::new(Mode::Gotek, vec![rom(1, "Turrican", TURRICAN), rom(2, "B", &["B.adf"]), rom(3, "C", &["C.adf"])]);
+    s.server.state.lock().unwrap().notes.push((1, 1, "my own note".into(), "keep".into()));
+    let romm = s.server.client();
+    let roms = s.server.roms();
+    let read = || -> Option<Vec<i64>> {
+        let notes: Vec<Vec<Note>> = romm.all_notes(&roms).unwrap();
+        let lines = picks::note_lines(Mode::Gotek, &notes[0])?;
+        let (ids, bad) = picks::from_note(Mode::Gotek, &roms[0], &lines);
+        assert!(bad.is_empty());
+        let mut ids: Vec<i64> = ids.into_iter().collect();
+        ids.sort();
+        Some(ids)
+    };
+    assert_eq!(read(), None);
+    for want in [vec![0, 1], vec![1], vec![]] {
+        let files: Vec<&RomFile> = want.iter().map(|&i| &roms[0].files[i]).collect();
+        romm.save_note(1, "gotek", Some(&picks::to_note(&files))).unwrap();
+        assert_eq!(read(), Some(files.iter().map(|f| f.id).collect()));
+        assert_eq!(s.server.state.lock().unwrap().notes.len(), 2);
+    }
+    romm.save_note(1, "gotek", None).unwrap();
+    assert_eq!(read(), None);
+    assert_eq!(s.server.state.lock().unwrap().notes[0].3, "keep");
+}
+
+#[test]
+fn wrong_token_is_explained() {
+    let s = Setup::new(Mode::Gotek, vec![]);
+    let err = Romm::new(&s.server.url, "wrong").roms(1).unwrap_err().to_string();
+    assert!(err.contains("rejected the token"), "{err}");
+}
+
+#[test]
+fn restoring_adds_only_missing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to): (&Path, &Path) = (&dir.path().join("a"), &dir.path().join("b"));
+    std::fs::create_dir_all(from.join("x")).unwrap();
+    std::fs::create_dir(to).unwrap();
+    std::fs::write(from.join("x/1"), b"1").unwrap();
+    std::fs::write(from.join("2"), b"2").unwrap();
+    std::fs::write(to.join("2"), b"mine").unwrap();
+    assert_eq!(job(|j| backup::copy_missing(from, to, j)).unwrap(), 1);
+    assert_eq!(std::fs::read(to.join("2")).unwrap(), b"mine");
+}

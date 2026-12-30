@@ -1,0 +1,165 @@
+<h1><img src="app/icons/128x128.png" width="48" align="top" alt=""> RomM Floppy Sync</h1>
+
+Copies games from your [RomM](https://romm.app) collections to the drive of a floppy emulator, and
+backs up your saved games on the way. For Windows, Linux and macOS.
+
+- **Amiga:** a Gotek with [FlashFloppy](https://github.com/keirf/flashfloppy), on a USB stick
+- **C64:** a [Pi1541](https://github.com/pi1541/Pi1541), on an SD card
+
+![The Amiga mode, with the versions of one game opened](docs/gotek.png)
+
+- **Pick the versions you want.** Tick them per game. Your picks are saved in RomM, so they are the
+  same on every computer.
+- **Sensible defaults.** For the Amiga, bad dumps, infected disks, duplicates and other languages
+  start unticked, with the reason shown.
+- **Saves are safe.** Disks on the drive are never overwritten, and changed ones are backed up
+  before every sync.
+- **Your own files stay.** Games that did not come from RomM are listed and left alone.
+
+<details>
+<summary>More screenshots</summary>
+
+| | |
+|---|---|
+| ![The C64 mode](docs/pi1541.png) | ![The review before a sync](docs/review.png) |
+| ![Dark theme](docs/gotek-dark.png) | ![Settings](docs/settings.png) |
+
+The games in the screenshots are invented.
+</details>
+
+## Install
+
+Download the file for your system from the
+[latest release](https://github.com/stanstrup/romm-floppy-sync/releases).
+
+| System | File | First start |
+|---|---|---|
+| Windows | `…-setup.exe` | If SmartScreen appears, choose **More info** and then **Run anyway** |
+| macOS | `….dmg` | If it is blocked, allow it in **System Settings > Privacy & Security** |
+| Linux | `….deb`, `….rpm` or `….AppImage` | Make the AppImage executable first |
+
+The warnings on Windows and macOS appear because the app is not signed.
+
+## Set up
+
+1. In RomM, open **Client API tokens** and make a token with the scopes `roms.read`,
+   `collections.read` and `roms.user.write`. The last one is only used to save your picks.
+2. Start the app, open **Settings**, and fill in the address of your server and the token.
+3. Choose a backup folder for each emulator you use.
+
+The token is kept in your system's password store.
+
+## Sync
+
+1. Choose **Amiga** or **C64**, a collection and your drive.
+2. Open a game to change which versions to copy.
+3. Choose **Review and sync**. You see everything that will happen before it starts.
+4. Eject the drive before you unplug it.
+
+Each sync backs up the drive, deletes what you ticked for deletion, and then copies what is missing.
+If it is interrupted, sync again: it continues where it stopped.
+
+### Picks
+
+Your picks are saved as a private note on the game in RomM, titled `gotek` or `pi1541`, with one file
+name per line. You can also write the note by hand, and use `*` and `?`:
+
+```
+*.d64
+```
+
+**Back to default** removes the note.
+
+### Deleting
+
+Versions you untick and games you remove from the collection stay on the drive until you tick them
+under **No longer needed** in the review. They are only deleted if the backup has an identical copy.
+
+The app keeps a list of the files it knows in `.romm-floppy-sync.json` on the drive. Without that
+file, games that have left the collection count as your own.
+
+### Backups
+
+In the backup folder, `current` mirrors the drive, and `older` has the previous version of every file
+that changed, by date and time. Nothing in it is ever deleted.
+
+To restore one disk, copy it back to the same place on the drive. To restore everything to an empty
+drive, use **Drive tools > Copy files** and choose the folder `current`.
+
+## The two modes
+
+| | Gotek | Pi1541 |
+|---|---|---|
+| Games go in | A folder per game | `1541/games`, with a folder for games with several files |
+| Copied | `.adf`, `.hfe`, `.img` and other images FlashFloppy reads | `.d64`, `.g64`, `.nib`, `.nbz`, `.t64`, `.d81`, `.prg` |
+| Unpacked | `.adz`, `.zip` | |
+| Not supported | `.dms`, `.ipf`, `.7z`, `.rar`, `.lha`, … | `.crt`, `.tap`, `.d71`, archives |
+| Also added if missing | `FF.CFG`, [Amiga Test Kit](https://github.com/keirf/amiga-stuff) (optional) | |
+
+**Pi1541:** the card needs the Pi1541 files first. **Drive tools > Copy files** can copy them from a
+working card or a backup. For `.d81` disks, the card also needs a 1581 ROM.
+
+<details>
+<summary>How Amiga versions are chosen by default</summary>
+
+Amiga files usually have [TOSEC](https://www.tosecdev.org) names, which describe each copy of a disk.
+A disk starts unticked if it is:
+
+- a **bad dump** or has a **virus**, and a clean copy of the same disk exists
+- an **alternate** or **identical** copy of a version that is already ticked
+- a crack that another group only **re-branded**
+- only in languages **other than English or Danish**
+
+Different cracks, trainers and fixed versions are all ticked. If the only copy of a disk is flawed,
+it is ticked too, so look for `[b]` and `[v …]` in the name.
+</details>
+
+## Format a drive
+
+**Drive tools > Format** makes a USB stick or SD card FAT32, which both emulators need.
+**This erases the whole drive.** To protect you, the app:
+
+- only lists removable drives, never one your system runs from
+- refuses if it finds disk images on the drive, because they may hold saved games
+- refuses drives over 256 GB, unless they are empty
+- asks you to type the name of the drive
+
+The new partition is at most 32 GB. On Linux, formatting needs `pkexec`, `sfdisk` and `mkfs.vfat`.
+
+## Problems
+
+| Message or problem | What to do |
+|---|---|
+| The token was rejected, or lacks a scope | Make a new token with all three scopes. |
+| The drive is not in the list | Choose **Refresh**. On Linux, open it in your file manager first. |
+| The stick uses 2048-byte sectors | FlashFloppy cannot read it. Use another stick. |
+| The backup folder is not available | Connect the network drive, or choose another folder. |
+| `checksum mismatch` | The download was damaged and not kept. Sync again. |
+| The Gotek shows no games | Check that it runs FlashFloppy and the stick is FAT32. |
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs), [Node.js](https://nodejs.org) and
+[Tauri's requirements](https://v2.tauri.app/start/prerequisites/).
+
+```
+npm install
+npx tauri dev      # run
+npx tauri build    # make an installer
+```
+
+| Folder | Contents |
+|---|---|
+| `core` | Sync, backup, RomM and drive handling, without the window |
+| `app` | The Tauri app around it |
+| `ui` | The interface, in plain HTML, CSS and JavaScript |
+| `tests/ui` | Drives the real app against a fake RomM server, and makes the screenshots |
+
+```
+cargo test -p floppy-core                        # core tests
+cargo build -p romm-floppy-sync && node tests/ui/run.mjs    # interface test, Windows only
+```
+
+## Licence
+
+[MIT](LICENSE). Not affiliated with RomM, FlashFloppy or Pi1541. The app contains no games.

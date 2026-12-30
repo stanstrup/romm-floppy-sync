@@ -1,0 +1,24 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "RomM Floppy Sync",
+  "identifier": "io.github.stanstrup.romm-floppy-sync",
+  "build": { "frontendDist": "../ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      { "title": "RomM Floppy Sync", "width": 1080, "height": 780, "minWidth": 720, "minHeight": 520 }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "deb", "rpm", "appimage", "dmg"],
+    "category": "Utility",
+    "shortDescription": "Sync RomM collections to a Gotek or Pi1541",
+    "license": "MIT",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "linux": { "deb": { "depends": ["dosfstools", "fdisk"] }, "rpm": { "depends": ["dosfstools"] } }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "The window only talks to this program's own commands",
+  "windows": ["main"],
+  "permissions": ["core:event:default"]
+}

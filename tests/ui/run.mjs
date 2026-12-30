@@ -1,0 +1,206 @@
+// Drives the real app on Windows against a fake RomM server, and makes the README screenshots.
+//   cargo build -p romm-floppy-sync && node tests/ui/run.mjs
+import { spawn, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import assert from "node:assert/strict";
+import { startMock } from "./mock-romm.mjs";
+
+const repo = path.resolve(import.meta.dirname, "../..");
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rfs-ui-"));
+const dirs = Object.fromEntries(["config", "gotek", "pi1541", "web"].map((d) => [d, path.join(tmp, d)]));
+Object.values(dirs).forEach((d) => fs.mkdirSync(d));
+const mock = await startMock();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Short drive letters, so that the screenshots look like real drives.
+const unused = "FGHIKLMNOPQRSTUVWXYZ".split("").filter((l) => !fs.existsSync(`${l}:\\`));
+const letters = [];
+function letterFor(dir) {
+  while (unused.length) {
+    const l = unused.shift();
+    try {
+      execFileSync("subst", [`${l}:`, dir], { stdio: "ignore" });
+      letters.push(l);
+      return l;
+    } catch {} // an empty CD drive, for example
+  }
+  throw new Error("no free drive letter");
+}
+const [stick, card] = [letterFor(dirs.gotek), letterFor(dirs.pi1541)];
+fs.mkdirSync(path.join(tmp, "nas/Amiga backup"), { recursive: true });
+fs.mkdirSync(path.join(tmp, "nas/C64 backup"));
+const nas = letterFor(path.join(tmp, "nas"));
+
+// A card with boot files, an own file, and a disk under another name.
+fs.mkdirSync(path.join(dirs.pi1541, "1541/games"), { recursive: true });
+fs.writeFileSync(path.join(dirs.pi1541, "kernel.img"), "x");
+fs.writeFileSync(path.join(dirs.pi1541, "1541/games/My own disk.d64"), "mine");
+const file = (name) => mock.all.flatMap((r) => r.files).find((f) => f.file_name === name);
+fs.writeFileSync(path.join(dirs.pi1541, "1541/games/disco.d64"), mock.content(file("Disco Submarine.d64")));
+
+fs.writeFileSync(path.join(dirs.config, "settings.json"), JSON.stringify({
+  server: mock.url, last_mode: "gotek", testkit: false,
+  gotek: { collection: 1, backup: `${nas}:\\Amiga backup`, folder: `${stick}:\\` },
+  pi1541: { collection: 2, backup: `${nas}:\\C64 backup`, folder: `${card}:\\` },
+}));
+
+const port = 9300 + Math.floor(Math.random() * 500);
+const app = spawn(path.join(repo, "target/debug/romm-floppy-sync.exe"), [], {
+  env: { ...process.env, ROMM_FLOPPY_SYNC_DIR: dirs.config, ROMM_TOKEN: "demo", WEBVIEW2_USER_DATA_FOLDER: dirs.web,
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` }, stdio: "inherit",
+});
+
+let ws, next = 0;
+const waiting = new Map(), errors = [];
+const cdp = (method, params = {}) => new Promise((resolve) => { waiting.set(++next, resolve); ws.send(JSON.stringify({ id: next, method, params })); });
+async function js(code) {
+  const r = await cdp("Runtime.evaluate", { expression: `(async () => { ${code} })()`, awaitPromise: true, returnByValue: true });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+  return r.result.value;
+}
+async function until(code, what = code) {
+  for (let i = 0; i < 150; i++) {
+    if (await js(`return !!(${code})`)) return;
+    await sleep(100);
+  }
+  throw new Error(`Timed out: ${what}\n${await js("return document.body.innerText")}`);
+}
+const button = (text, scope = "document") => `[...${scope}.querySelectorAll("button")].find((b) => b.textContent.trim().startsWith(${JSON.stringify(text)}))`;
+const click = async (text, scope) => { await until(button(text, scope), `button ${text}`); await js(`${button(text, scope)}.click()`); };
+const text = (sel) => js(`return document.querySelector("${sel}").innerText`);
+const openGame = (name) => js(`[...document.querySelectorAll(".head")].find((h) => h.querySelector(".name").textContent === "${name}").click()`);
+const ready = () => until(`document.getElementById("summary").textContent.includes("to copy")`, "comparison");
+async function choose(id, value) {
+  await until(`[...document.getElementById("${id}").options].some((o) => o.value === ${JSON.stringify(value)})`);
+  await js(`const s = document.getElementById("${id}"); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event("change"))`);
+}
+async function shot(name) {
+  await js("document.activeElement?.blur()");
+  await sleep(500);
+  const { data } = await cdp("Page.captureScreenshot", { format: "png" });
+  fs.writeFileSync(path.join(repo, "docs", `${name}.png`), Buffer.from(data, "base64"));
+}
+const theme = (value) => cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
+
+try {
+  let page;
+  for (let i = 0; !page && i < 100; i++) {
+    await sleep(150);
+    page = await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json()).then((l) => l.find((t) => t.type === "page")).catch(() => null);
+  }
+  ws = new WebSocket(page.webSocketDebuggerUrl);
+  ws.onmessage = ({ data }) => {
+    const m = JSON.parse(data);
+    if (m.id) { waiting.get(m.id)(m.result ?? {}); waiting.delete(m.id); }
+    if (m.method === "Runtime.exceptionThrown") errors.push(m.params.exceptionDetails.exception?.description);
+    if (m.method === "Log.entryAdded" && m.params.entry.level === "error") errors.push(m.params.entry.text);
+  };
+  await new Promise((r) => (ws.onopen = r));
+  await cdp("Runtime.enable"); await cdp("Log.enable");
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 1080, height: 760, deviceScaleFactor: 1.5, mobile: false });
+  await theme("light");
+
+  console.log("gotek: games and defaults");
+  await until(`document.querySelectorAll(".game").length === 8`, "8 games");
+  await until(`!document.getElementById("refresh").disabled`, "drives listed");
+  await choose("drive", `${stick}:\\`);
+  await ready();
+  assert.match(await text("#summary"), /^13 files to copy/);
+  await openGame("Moss Keeper");
+  await until(`document.querySelectorAll("img.cover").length > 5`, "covers");
+  assert.deepEqual(await js(`return [...document.querySelectorAll(".version input")].map((i) => i.checked)`), [true, true, false, false, false, false, false, true, true]);
+
+  console.log("picks are saved in RomM");
+  const boxes = (n) => js(`document.querySelectorAll(".version input")[${n}].click()`);
+  await boxes(7); await boxes(8); // two quick clicks
+  await until(`document.getElementById("summary").textContent.startsWith("11 files")`);
+  await until(`!document.body.innerText.includes("Saving…")`);
+  assert.equal(mock.notes.length, 1);
+  assert.equal(mock.notes[0].title, "gotek");
+  assert.equal(mock.notes[0].content, "- `Moss Keeper (1991)(Fernlight)(Disk 1 of 2)[cr QTX].adf`\n- `Moss Keeper (1991)(Fernlight)(Disk 2 of 2)[cr QTX].adf`");
+  await shot("gotek");
+  await theme("dark"); await shot("gotek-dark"); await theme("light");
+
+  console.log("a failed save is shown, and can be repeated");
+  mock.failNotes = true;
+  await boxes(0);
+  await until(`document.getElementById("notices").innerText.includes("roms.user.write")`);
+  mock.failNotes = false;
+  await boxes(0);
+  await until(`!document.getElementById("notices").innerText && !document.body.innerText.includes("Saving…")`);
+  await ready();
+
+  console.log("sync");
+  await click("Review and sync");
+  await until(`document.querySelector("dialog[open] h2")?.textContent.startsWith("Sync to")`);
+  await shot("review");
+  await click("Back up and sync");
+  await until(`document.querySelector("dialog h2").textContent === "Done"`);
+  assert.match(await text("dialog"), /Copied 11, kept 0/);
+  assert.ok(fs.existsSync(path.join(dirs.gotek, "Glacier Golf/Glacier Golf (1993)(Polar Bit).adf")));
+  assert.ok(fs.existsSync(path.join(dirs.gotek, "FF.CFG")));
+  await click("Close", `document.querySelector("dialog")`);
+
+  console.log("an unticked version can be deleted, with a save in the backup");
+  const rust = path.join(dirs.gotek, "Rust Runners/Rust Runners (1990)(Oxide)[cr NVA].adf");
+  fs.writeFileSync(rust, "SAVED GAME");
+  await openGame("Moss Keeper"); await openGame("Rust Runners");
+  await boxes(2);
+  await until(`document.getElementById("summary").textContent.includes("1 no longer needed")`);
+  await click("Review and sync");
+  await until(`document.querySelector("dialog[open] .list input")`);
+  await js(`document.querySelector("dialog .list input").click()`);
+  await click("Back up and sync");
+  await until(`document.querySelector("dialog h2").textContent === "Done"`);
+  assert.match(await text("dialog"), /Copied 0, kept 10, deleted 1/);
+  assert.ok(!fs.existsSync(rust));
+  assert.equal(fs.readFileSync(path.join(tmp, "nas/Amiga backup/current/Rust Runners", path.basename(rust)), "utf8"), "SAVED GAME");
+  await click("Close", `document.querySelector("dialog")`);
+  await click("Back to default");
+  await until(`document.getElementById("summary").textContent.startsWith("1 file to copy")`);
+  assert.equal(mock.notes.length, 1, "the note is gone again");
+
+  console.log("pi1541");
+  await click("C64");
+  await until(`document.querySelectorAll(".game").length === 6 && !document.getElementById("refresh").disabled`);
+  await choose("drive", `${card}:\\`);
+  await ready();
+  assert.match(await text("#summary"), /^6 files to copy .* 1 already on the drive/);
+  assert.match(await text("#notices"), /1581 ROM/);
+  await openGame("Cobalt Canyon");
+  await shot("pi1541");
+  await click("Review and sync");
+  await until(`document.querySelector("dialog[open]")`);
+  assert.match(await text("dialog"), /Your own files \(1\)/);
+  await click("Back up and sync");
+  await until(`document.querySelector("dialog h2").textContent === "Done"`);
+  assert.deepEqual(fs.readdirSync(path.join(dirs.pi1541, "1541/games")).sort(),
+    ["Beetle Relay +3 [HLX].d64", "Cobalt Canyon", "Marble Post", "My own disk.d64", "Turnip Wars_v1.2_+6D.d64", "disco.d64"].sort());
+  await click("Close", `document.querySelector("dialog")`);
+
+  console.log("tools and settings");
+  await click("Drive tools"); await until(`document.querySelector("dialog[open]")`);
+  assert.match(await text("dialog"), /Format a drive/);
+  await click("Close", `document.querySelector("dialog")`);
+  await click("Settings"); await until(`document.querySelector("dialog[open]")`);
+  await js(`document.querySelector("dialog input[type=text]").value = "https://romm.example.org"`);
+  await shot("settings");
+  await click("Save", `document.querySelector("dialog")`);
+  await until(`document.querySelector("dialog .bad")?.textContent.includes("Paste a token for this server")`, "the token is not sent to another server");
+  await click("Cancel", `document.querySelector("dialog")`);
+  assert.deepEqual(errors, []);
+  console.log("PASS");
+} catch (e) {
+  console.error(e, errors);
+  process.exitCode = 1;
+  await Promise.race([shot("../target/failed").catch(() => {}), sleep(3000)]);
+} finally {
+  app.kill();
+  mock.server.close(); mock.server.closeAllConnections();
+  await sleep(700);
+  for (const l of letters) execFileSync("subst", [`${l}:`, "/d"]);
+  try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
+  process.exit();
+}

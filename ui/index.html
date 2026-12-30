@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RomM Floppy Sync</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="main.js"></script>
+</head>
+<body>
+  <header>
+    <div class="modes" role="radiogroup" aria-label="Floppy emulator">
+      <button role="radio" data-mode="gotek"><b>Amiga</b> Gotek</button>
+      <button role="radio" data-mode="pi1541"><b>C64</b> Pi1541</button>
+    </div>
+    <label class="field">Collection <select id="collection"></select></label>
+    <label class="field">Drive <select id="drive"></select></label>
+    <button id="refresh" title="Look for drives again">Refresh</button>
+    <span class="grow"></span>
+    <button id="tools">Drive tools</button>
+    <button id="open-settings">Settings</button>
+  </header>
+  <div id="notices" aria-live="polite"></div>
+  <div class="listbar">
+    <input id="search" type="search" placeholder="Search games" aria-label="Search games">
+    <select id="filter" aria-label="Show">
+      <option value="all">All games</option>
+      <option value="several">Several versions</option>
+      <option value="picked">With my picks</option>
+      <option value="copy">To be copied</option>
+      <option value="attention">Needs attention</option>
+    </select>
+    <span class="grow"></span>
+    <span id="count" class="dim"></span>
+  </div>
+  <main id="games"></main>
+  <footer>
+    <span id="summary"></span>
+    <span class="grow"></span>
+    <button id="sync" class="primary" disabled>Review and sync</button>
+  </footer>
+  <dialog id="dialog"></dialog>
+</body>
+</html>

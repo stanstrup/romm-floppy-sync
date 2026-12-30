@@ -1,0 +1,25 @@
+[package]
+name = "floppy-core"
+description = "Sync, backup and drive handling for RomM Floppy Sync, without the GUI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+flate2 = "1"
+fs4 = "0.13"
+percent-encoding = "2"
+plist = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+ureq = { version = "3", features = ["json", "platform-verifier"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

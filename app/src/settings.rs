@@ -1,0 +1,87 @@
+//! Settings in a file, and the token in the system's password store.
+
+use anyhow::{Context, Result};
+use floppy_core::mode::Mode;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use tauri::{AppHandle, Manager};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModeSettings {
+    pub collection: Option<i64>,
+    pub backup: Option<PathBuf>,
+    /// A folder used instead of a drive.
+    pub folder: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub server: String,
+    pub last_mode: Mode,
+    pub gotek: ModeSettings,
+    pub pi1541: ModeSettings,
+    /// Add Amiga Test Kit to Gotek sticks.
+    pub testkit: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            server: String::new(),
+            last_mode: Mode::Gotek,
+            gotek: Default::default(),
+            pi1541: Default::default(),
+            testkit: true,
+        }
+    }
+}
+
+/// ROMM_FLOPPY_SYNC_DIR keeps test runs away from the real settings.
+fn file(app: &AppHandle) -> Result<PathBuf> {
+    let dir = match std::env::var_os("ROMM_FLOPPY_SYNC_DIR") {
+        Some(d) => d.into(),
+        None => app.path().app_config_dir()?,
+    };
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join("settings.json"))
+}
+
+impl Settings {
+    pub fn mode(&self, mode: Mode) -> &ModeSettings {
+        match mode {
+            Mode::Gotek => &self.gotek,
+            Mode::Pi1541 => &self.pi1541,
+        }
+    }
+
+    pub fn load(app: &AppHandle) -> Settings {
+        let data = file(app).and_then(|f| Ok(std::fs::read(f)?));
+        data.ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, app: &AppHandle) -> Result<()> {
+        floppy_core::files::replace(&file(app)?, &serde_json::to_vec_pretty(self)?)
+            .context("Cannot save the settings")
+    }
+}
+
+fn entry() -> Result<keyring::Entry> {
+    Ok(keyring::Entry::new("romm-floppy-sync", "romm-token")?)
+}
+
+fn from_env() -> Option<String> {
+    std::env::var("ROMM_TOKEN").ok().filter(|t| !t.trim().is_empty())
+}
+
+pub fn load_token() -> Option<String> {
+    from_env().or_else(|| entry().ok()?.get_password().ok())
+}
+
+pub fn save_token(token: &str) -> Result<()> {
+    if from_env().is_some() {
+        return Ok(()); // a test run, or managed elsewhere
+    }
+    Ok(entry()?.set_password(token)?)
+}
