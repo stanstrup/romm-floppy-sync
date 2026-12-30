@@ -2,11 +2,11 @@
 
 use crate::files::{exists, install, join, rename_new, walk, write_new};
 use crate::mode::{Layout, Mode};
-use crate::names::suffix;
+use crate::names::{game_folders, suffix};
 use crate::picks::Picks;
 use crate::plan::{self, Index, Manifest, Move, Plan, Removable};
 use crate::romm::{Rom, Romm};
-use crate::{backup, testkit, Job};
+use crate::{backup, swaplist, testkit, Job};
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde::Serialize;
@@ -39,6 +39,8 @@ pub struct Request<'a> {
     /// Paths from [`Plan::moves`] that the user ticked.
     pub moves: &'a [String],
     pub testkit: bool,
+    /// Make swap lists for a Pi1541.
+    pub swap_lists: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -47,6 +49,8 @@ pub struct Outcome {
     pub kept: usize,
     pub deleted: usize,
     pub moved: usize,
+    /// Swap lists that were made, changed or removed.
+    pub lists: usize,
     pub failed: Vec<String>,
     pub backup: Option<backup::Summary>,
 }
@@ -88,6 +92,8 @@ fn change(romm: &Romm, req: &Request, job: &Job, plan: &Plan, index: &Index,
         }
     }
 
+    // What is on the drive in the end, by game.
+    let mut present: Vec<(i64, String)> = plan.kept.iter().map(|k| (k.rom_id, k.rel.clone())).collect();
     let moves: Vec<&Move> = plan.moves.iter().filter(|m| req.moves.contains(&m.from)).collect();
     if !moves.is_empty() {
         job.phase("Moving games");
@@ -103,6 +109,7 @@ fn change(romm: &Romm, req: &Request, job: &Job, plan: &Plan, index: &Index,
         }
         job.log(format!("Moved {} to {}", m.from, m.to));
         out.moved += 1;
+        present.iter_mut().filter(|(_, rel)| *rel == m.from).for_each(|(_, rel)| *rel = m.to.clone());
     }
 
     // Not known for every kind of drive. Then a full one shows up when a file cannot be written.
@@ -135,6 +142,7 @@ fn change(romm: &Romm, req: &Request, job: &Job, plan: &Plan, index: &Index,
                 manifest.files.insert(index.from_root(&c.rel), file.sha1().unwrap_or("").into());
                 job.log(format!("Copied {}", c.rel));
                 out.copied += 1;
+                present.push((c.rom_id, c.rel.clone()));
             }
             Err(e) => {
                 let text = format!("{}: {e:#}", c.rel);
@@ -148,6 +156,18 @@ fn change(romm: &Romm, req: &Request, job: &Job, plan: &Plan, index: &Index,
     }
     job.progress(plan.copy.len(), plan.copy.len(), "");
 
+    if req.mode == Mode::Pi1541 && req.swap_lists && !req.roms.is_empty() {
+        job.phase("Making swap lists");
+        let mut folders = game_folders(req.mode, req.roms);
+        let games: Vec<(String, Vec<String>)> = req.roms.iter().filter_map(|r| {
+            let files = present.iter().filter(|(id, _)| *id == r.id).map(|(_, rel)| index.from_root(rel));
+            Some((folders.remove(&r.id)?, files.collect()))
+        }).collect();
+        match swaplist::update(req.root, &games, manifest) {
+            Ok(n) => out.lists = n,
+            Err(e) => job.warn(format!("Could not make the swap lists ({e:#}). The games are fine.")),
+        }
+    }
     if req.mode == Mode::Gotek && req.testkit {
         job.phase("Adding Amiga Test Kit");
         match testkit::add(req.root) {

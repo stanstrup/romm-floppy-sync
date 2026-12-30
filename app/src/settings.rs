@@ -36,6 +36,10 @@ pub struct Settings {
     pub pi1541: ModeSettings,
     /// Add Amiga Test Kit to Gotek sticks.
     pub testkit: bool,
+    /// Make swap lists on Pi1541 cards.
+    pub swap_lists: bool,
+    /// Look for new versions when the program starts.
+    pub updates: bool,
 }
 
 impl Default for Settings {
@@ -47,6 +51,8 @@ impl Default for Settings {
             gotek: Default::default(),
             pi1541: Default::default(),
             testkit: true,
+            swap_lists: true,
+            updates: true,
         }
     }
 }

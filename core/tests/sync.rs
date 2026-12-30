@@ -159,7 +159,7 @@ impl Setup {
         let delete: Vec<String> = delete.iter().map(|s| s.to_string()).collect();
         let req = Request {
             mode: self.mode, layout: self.layout, root: &self.root, backup: Some(&self.backup), roms: &self.server.roms(),
-            picks: &self.picks, delete: &delete, moves, testkit: false,
+            picks: &self.picks, delete: &delete, moves, testkit: false, swap_lists: true,
         };
         job(|job| sync::run(&self.server.client(), &req, job))
     }
@@ -174,7 +174,7 @@ impl Setup {
     }
 
     fn on_drive(&self) -> Vec<String> {
-        let mut all = files::walk(&self.games(), &|r| r == files::MANIFEST || r == "FF.CFG").unwrap();
+        let mut all = files::walk(&self.games(), &|r| r == files::MANIFEST || r == "FF.CFG" || r.ends_with(".lst")).unwrap();
         all.sort();
         all
     }
@@ -321,7 +321,7 @@ fn stops_without_a_safe_backup() {
 #[test]
 fn cancelling_stops_the_sync() {
     let s = Setup::new(Mode::Gotek, vec![rom(1, "A", &["A.adf"])]);
-    let req = Request { mode: s.mode, layout: s.layout, root: &s.root, backup: None, roms: &s.server.roms(), picks: &s.picks, delete: &[], moves: &[], testkit: false };
+    let req = Request { mode: s.mode, layout: s.layout, root: &s.root, backup: None, roms: &s.server.roms(), picks: &s.picks, delete: &[], moves: &[], testkit: false, swap_lists: true };
     let job = Job { report: &|_| (), cancel: &AtomicBool::new(true) };
     assert!(sync::run(&s.server.client(), &req, &job).unwrap_err().to_string().starts_with("Cancelled"));
     assert!(s.on_drive().is_empty());
@@ -455,7 +455,7 @@ fn change_layout(mode: Mode, ext: &str, from: Layout) {
             assert_eq!(s.read(tapper), save);
             let again = s.sync(&[]).unwrap().backup.unwrap();
             assert_eq!((again.new, again.changed.len()), (0, 0), "{case}");
-            let current = files::walk(&mode.games_path(&s.backup.join("current")), &|r| r == "FF.CFG").unwrap();
+            let current = files::walk(&mode.games_path(&s.backup.join("current")), &|r| r == "FF.CFG" || !with_manifest && r.ends_with(".lst")).unwrap();
             assert_eq!(current, want, "{case}");
         }
     }
@@ -472,4 +472,92 @@ fn moving_never_overwrites() {
     let out = s.sync_moving(&[], &["A/Lotus.adf".into()]).unwrap();
     assert_eq!(out.moved, 0);
     assert_eq!(s.on_drive(), ["A/Lotus.adf"]);
+}
+
+#[test]
+fn old_versions_can_be_restored() {
+    let mut s = Setup::new(Mode::Gotek, vec![rom(1, "Lotus", &["Lotus.adf"]), rom(2, "Zool", &["Zool.adf"])]);
+    s.sync(&[]).unwrap();
+    s.sync(&[]).unwrap(); // the backup comes before the copying, so this one has the games
+    let original = s.read("Lotus/Lotus.adf");
+    let save = |n: u8| original.iter().map(|b| b ^ n).collect::<Vec<u8>>(); // the same size
+    s.put("Lotus/Lotus.adf", &save(1));
+    s.sync(&[]).unwrap();
+    s.put("Lotus/Lotus.adf", &save(2));
+    s.sync(&[]).unwrap();
+    // The game moves, and saves again. Its old versions are still found.
+    s.layout = Layout { folders: Folders::Never, letters: true };
+    s.sync_moving(&[], &["Lotus/Lotus.adf".into()]).unwrap();
+    let rel = "L/Lotus.adf";
+    s.put(rel, &save(3));
+
+    let find = || {
+        let roms = s.server.roms();
+        let places = plan::places(s.mode, &roms, &HashSet::from([100]));
+        let all = backup::history(&s.root, &s.backup, rel, &places[&100], roms[0].files[0].sha1().unwrap()).unwrap();
+        assert_eq!((all.len(), all[0].rel.as_str()), (1, rel));
+        all[0].versions.clone()
+    };
+    let stored = |v: &backup::Version| {
+        let dir = if v.from == "current" { s.backup.clone() } else { s.backup.join("older") };
+        std::fs::read(files::join(&dir.join(&v.from), &v.rel)).unwrap()
+    };
+    let versions = find();
+    assert_eq!(versions.iter().map(stored).collect::<Vec<_>>(), [save(2), save(1), original.clone()]);
+    assert_eq!(versions.iter().map(|v| v.original).collect::<Vec<_>>(), [false, false, true]);
+
+    backup::restore(&s.root, &s.backup, rel, &versions[1]).unwrap();
+    assert_eq!(s.read(rel), save(1));
+    // What was replaced had never been backed up. Now it is, and nothing else is lost.
+    let after: Vec<Vec<u8>> = find().iter().map(stored).collect();
+    assert_eq!(after.len(), 3);
+    assert!([save(3), save(2), original.clone()].iter().all(|v| after.contains(v)));
+    backup::restore(&s.root, &s.backup, rel, &find()[0]).unwrap();
+    assert_eq!(s.read(rel), save(3));
+    let plan = s.plan();
+    assert_eq!((plan.copy.len(), plan.kept.len()), (0, 2), "still known as the RomM file");
+
+    std::fs::rename(&s.backup, s.backup.with_extension("gone")).unwrap();
+    assert!(backup::restore(&s.root, &s.backup, rel, &versions[0]).is_err());
+    assert_eq!(s.read(rel), save(3));
+}
+
+#[test]
+fn swap_lists() {
+    let sides = ["Robocop side B.d64", "Robocop side A.d64"];
+    let mut s = Setup::new(Mode::Pi1541, vec![rom(1, "Robocop", &sides), rom(2, "Tapper", &["Tapper.d64"])]);
+    let list = |s: &Setup| {
+        let all = files::walk(&s.games(), &|r| !r.ends_with(".lst") && r.contains('.')).unwrap();
+        all.into_iter().map(|r| (r.clone(), String::from_utf8(s.read(&r)).unwrap())).collect::<Vec<_>>()
+    };
+    let text = "Robocop side A.d64\r\nRobocop side B.d64\r\n\0".to_string();
+    assert_eq!(s.sync(&[]).unwrap().lists, 1);
+    assert_eq!(list(&s), [("Robocop/Robocop.lst".to_string(), text.clone())]);
+    assert_eq!(s.sync(&[]).unwrap().lists, 0);
+    assert!(s.backup.join("current/1541/games/Robocop").exists());
+    assert!(!s.backup.join("current/1541/games/Robocop/Robocop.lst").exists(), "it can be made again");
+
+    // They follow the games, also away.
+    s.layout = Layout { folders: Folders::Never, letters: false };
+    let moves: Vec<String> = s.plan().moves.into_iter().map(|m| m.from).collect();
+    s.sync_moving(&[], &moves).unwrap();
+    assert_eq!(list(&s), [("Robocop.lst".to_string(), text)]);
+    assert!(!s.games().join("Robocop").exists());
+    s.picks.insert(1, HashSet::from([101]));
+    s.sync(&["Robocop side B.d64"]).unwrap();
+    assert_eq!(list(&s), []);
+
+    // A list the user made or changed is theirs, and is backed up.
+    s.put("Robocop.lst", b"mine");
+    s.picks.clear();
+    assert_eq!(s.sync(&[]).unwrap().lists, 0);
+    assert_eq!(list(&s), [("Robocop.lst".to_string(), "mine".to_string())]);
+    assert!(s.backup.join("current/1541/games/Robocop.lst").exists());
+
+    // Games of another collection stay, and so do their lists.
+    std::fs::remove_file(s.games().join("Robocop.lst")).unwrap();
+    s.sync(&[]).unwrap();
+    s.server.state.lock().unwrap().roms.remove(0);
+    s.sync(&[]).unwrap();
+    assert_eq!(list(&s).len(), 1);
 }

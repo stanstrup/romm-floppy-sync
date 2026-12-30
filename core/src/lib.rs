@@ -8,8 +8,10 @@ pub mod names;
 pub mod picks;
 pub mod plan;
 pub mod romm;
+pub mod swaplist;
 pub mod sync;
 pub mod testkit;
+pub mod update;
 
 /// What a long job reports while it runs.
 #[derive(Debug, Clone, serde::Serialize)]

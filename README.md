@@ -15,6 +15,8 @@ backs up your saved games on the way. For Windows, Linux and macOS.
 - **Saves are safe.** Disks on the drive are never overwritten, and changed ones are backed up
   before every sync.
 - **Light and dark.** Follows your system, or choose one in **Settings**.
+- **Restore a save.** Go back to an older version of one game from the backup.
+- **Swap lists** for the Pi1541, to change disks with its buttons.
 - **File names explained.** Click the **i** to see what `[cr QTX]`, `[a2]` or `+6D` means.
 - **Your folder layout.** Flat, a folder per game, or by first letter.
 - **Your own files stay.** Games that did not come from RomM are listed and left alone.
@@ -27,6 +29,7 @@ backs up your saved games on the way. For Windows, Linux and macOS.
 | ![The C64 mode](docs/pi1541.png) | ![The review before a sync](docs/review.png) |
 | ![Dark theme](docs/gotek-dark.png) | ![Settings](docs/settings.png) |
 | ![Moving games to another folder layout](docs/layout.png) | ![The abbreviations in a file name explained](docs/explain.png) |
+| ![Restoring an older save of a game](docs/restore.png) | |
 
 The games in the screenshots are invented.
 </details>
@@ -58,7 +61,7 @@ The token is kept in your system's password store.
 1. Choose **Amiga** or **C64**, a collection and your drive.
 2. Open a game to change which versions to copy.
 3. Choose **Review and sync**. You see everything that will happen before it starts.
-4. Eject the drive before you unplug it.
+4. Choose **Eject drive** when it is done, and unplug it.
 
 Each sync backs up the drive, deletes what you ticked for deletion, and then copies what is missing.
 If it is interrupted, sync again: it continues where it stopped.
@@ -106,7 +109,10 @@ file, games that have left the collection count as your own.
 In the backup folder, `current` mirrors the drive, and `older` has the previous version of every file
 that changed, by date and time. Nothing in it is ever deleted.
 
-To restore one disk, copy it back to the same place on the drive. To restore everything to an empty
+To go back to an older save, open the game and choose **Restore a save**. What is on the drive goes to
+the backup first, so you can change back.
+
+To restore everything to an empty
 drive, use **Drive tools > Copy files** and choose the folder `current`.
 
 ## The two modes
@@ -119,6 +125,11 @@ drive, use **Drive tools > Copy files** and choose the folder `current`.
 | Unpacked | `.adz`, `.zip` | |
 | Not supported | `.dms`, `.ipf`, `.7z`, `.rar`, `.lha`, … | `.crt`, `.tap`, `.d71`, archives |
 | Also added if missing | `FF.CFG`, [Amiga Test Kit](https://github.com/keirf/amiga-stuff) (optional) | |
+
+**Swap lists:** for games with several `.d64`, `.g64`, `.nib` or `.nbz` disks, the app makes a `.lst` file
+next to them, such as `Robocop.lst`. Choose it on the Pi1541 to put in all disks at once, and change
+disks with the buttons. The list only has files whose names show that they belong together. Lists you
+made or changed yourself are left alone. You can turn this off in **Settings**.
 
 **Pi1541:** the card needs the Pi1541 files first. **Drive tools > Copy files** can copy them from a
 working card or a backup. For `.d81` disks, the card also needs a 1581 ROM.
@@ -160,6 +171,11 @@ The new partition is at most 32 GB. On Linux, formatting needs `pkexec`, `sfdisk
 | The backup folder is not available | Connect the network drive, or choose another folder. |
 | `checksum mismatch` | The download was damaged and not kept. Sync again. |
 | The Gotek shows no games | Check that it runs FlashFloppy and the stick is FAT32. |
+
+## New versions
+
+When it starts, the app asks GitHub if there is a newer version. Nothing about you or your games is
+sent. You can turn this off in **Settings**.
 
 ## Build it yourself
 

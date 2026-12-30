@@ -74,6 +74,7 @@ export function startMock() {
     const parts = url.pathname.split("/").slice(1);
     const send = (code, data) => { res.writeHead(code); res.end(Buffer.isBuffer(data) ? data : JSON.stringify(data)); };
     if (parts[0] === "assets") return send(200, png(all.find((r) => r.id === parseInt(parts[2])).color));
+    if (parts[0] === "releases") return send(200, [{ tag_name: "v99.1.0" }]);
     if (req.headers.authorization !== "Bearer demo") return send(401, {});
     const [, what, rom, sub, noteId] = parts;
     if (what === "collections") return send(200, Object.entries(GAMES).map(([i, [name, g]]) => ({ id: +i, name, rom_count: g.length })));

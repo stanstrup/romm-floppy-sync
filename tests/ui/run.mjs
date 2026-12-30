@@ -49,7 +49,7 @@ fs.writeFileSync(path.join(dirs.config, "settings.json"), JSON.stringify({
 // UI_TEST_PORT: the app was built with this debugging port, see .github/workflows/build.yml.
 const port = Number(process.env.UI_TEST_PORT) || 9300 + Math.floor(Math.random() * 500);
 const app = spawn(path.join(repo, "target/debug/romm-floppy-sync.exe"), [], {
-  env: { ...process.env, ROMM_FLOPPY_SYNC_DIR: dirs.config, ROMM_TOKEN: "demo", WEBVIEW2_USER_DATA_FOLDER: dirs.web,
+  env: { ...process.env, ROMM_FLOPPY_SYNC_DIR: dirs.config, ROMM_TOKEN: "demo", ROMM_FLOPPY_SYNC_RELEASES: `${mock.url}/releases`, WEBVIEW2_USER_DATA_FOLDER: dirs.web,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` }, stdio: "inherit",
 });
 
@@ -107,6 +107,9 @@ try {
   console.log("gotek: games and defaults");
   await until(`document.querySelectorAll(".game").length === 8`, "8 games");
   await until(`!document.getElementById("refresh").disabled`, "drives listed");
+  await until(`document.getElementById("notices").innerText.includes("Version 99.1.0 of RomM Floppy Sync")`, "a new version is announced");
+  await click("Not now");
+  assert.equal(await text("#notices"), "");
   await choose("drive", `${stick}:\\`);
   await ready();
   assert.match(await text("#summary"), /^13 files to copy/);
@@ -189,6 +192,31 @@ try {
   assert.ok(fs.existsSync(path.join(dirs.gotek, "M/Moss Keeper")) && !fs.existsSync(path.join(dirs.gotek, "Moss Keeper")));
   await click("Close", `document.querySelector("dialog")`);
 
+  console.log("restore a save");
+  const golf = path.join(dirs.gotek, "G/Glacier Golf (1993)(Polar Bit).adf");
+  const original = fs.readFileSync(golf);
+  const played = Buffer.from(original).fill(1, 0, 9);
+  const syncNow = async () => {
+    await click("Review and sync"); await until(`document.querySelector("dialog[open] h2")?.textContent.startsWith("Sync to")`);
+    await click("Back up and sync"); await until(`document.querySelector("dialog h2").textContent === "Done"`);
+    await click("Close", `document.querySelector("dialog")`);
+    await until(`!document.querySelector("dialog[open]") && !document.getElementById("sync").disabled`);
+  };
+  await syncNow();
+  fs.writeFileSync(golf, played);
+  await syncNow();
+  fs.writeFileSync(golf, Buffer.from(original).fill(2, 0, 9)); // a save that went wrong
+  await openGame("Glacier Golf");
+  await click("Restore a save…");
+  await until(`document.querySelectorAll("dialog .save").length === 2`, "two versions");
+  assert.match(await text("dialog"), /Last backup[^]*Until .* as it came from RomM/);
+  await shot("restore");
+  await click("Restore", `document.querySelector("dialog .save")`);
+  await until(`document.querySelector("dialog h2").textContent === "Done"`);
+  assert.deepEqual(fs.readFileSync(golf), played);
+  await click("Close", `document.querySelector("dialog")`);
+  await ready();
+
   console.log("pi1541");
   await click("C64");
   await until(`document.querySelectorAll(".game").length === 6 && !document.getElementById("refresh").disabled`);
@@ -205,6 +233,9 @@ try {
   await until(`document.querySelector("dialog h2").textContent === "Done"`);
   assert.deepEqual(fs.readdirSync(path.join(dirs.pi1541, "1541/games")).sort(),
     ["Beetle Relay +3 [HLX].d64", "Cobalt Canyon", "Marble Post", "My own disk.d64", "Turnip Wars_v1.2_+6D.d64", "disco.d64"].sort());
+  assert.match(await text("dialog"), /Updated 1 swap list/);
+  assert.equal(fs.readFileSync(path.join(dirs.pi1541, "1541/games/Marble Post/Marble Post.lst"), "utf8"),
+    "Marble Post side A.d64\r\nMarble Post side B.d64\r\n\0");
   await click("Close", `document.querySelector("dialog")`);
 
   console.log("theme");
@@ -230,7 +261,7 @@ try {
 
   console.log("tools and settings");
   await click("Drive tools"); await until(`document.querySelector("dialog[open]")`);
-  assert.match(await text("dialog"), /Format a drive/);
+  assert.match(await text("dialog"), /No USB stick or memory card found/);
   await click("Close", `document.querySelector("dialog")`);
   await click("Settings"); await until(`document.querySelector("dialog[open]")`);
   await js(`document.querySelector("dialog input[type=text]").value = "https://romm.example.org"`);

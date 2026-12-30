@@ -20,6 +20,7 @@ const state = {
   explained: new Set(), // ids of the files whose name is explained
   saving: new Map(), // game id -> promise
   error: "",
+  update: null, // a newer version of this program
   request: 0, // counts loads, so that a slow answer to an old one is ignored
 };
 
@@ -187,6 +188,9 @@ function notices() {
   const broken = state.games?.filter((g) => g.saveError) ?? [];
   if (broken.length) add(`Picks not saved in RomM for ${broken.map((g) => g.title).join(", ")}. ${broken[0].saveError}`, true,
     h("button", { onclick: () => broken.forEach((g) => setPicks(g, g.picked ? ticked(g) : null)) }, "Save again"));
+  if (state.update) add(`Version ${state.update} of RomM Floppy Sync is available.`, false,
+    h("button", { onclick: () => invoke("open_releases").catch((e) => showError("New version", e)) }, "Download"),
+    h("button", { onclick: () => { state.update = null; render(); } }, "Not now"));
   const volume = selectedVolume();
   const format = () => h("button", { onclick: () => formatDialog(volume.drive) }, "Format…");
   volume?.view.problems.forEach((p) => add(p, true, p.includes("needs FAT32") && format()));
@@ -257,10 +261,14 @@ function versions(game, copy, kept) {
     h("span.dim", {}, size(f.size)));
   return h("div.versions", {},
     game.warnings.map((w) => h("div.note", {}, w)),
-    game.files.length > 1 && h("div.actions", {},
-      h("button.link", { onclick: () => setPicks(game, game.files.map((f) => f.id)) }, "Select all"),
-      h("button.link", { onclick: () => setPicks(game, []) }, "Select none"),
-      game.picked && h("button.link", { onclick: () => setPicks(game, null) }, "Back to default")),
+    h("div.actions", {},
+      game.files.length > 1 && [
+        h("button.link", { onclick: () => setPicks(game, game.files.map((f) => f.id)) }, "Select all"),
+        h("button.link", { onclick: () => setPicks(game, []) }, "Select none"),
+        game.picked && h("button.link", { onclick: () => setPicks(game, null) }, "Back to default"),
+      ],
+      state.preview?.backup && game.files.some((f) => kept.has(f.id))
+        && h("button.link", { onclick: () => restoreDialog(game) }, "Restore a save…")),
     game.files.map(row),
     game.unusable.map((u) => h("div.version.dim", {}, u)));
 }
@@ -366,7 +374,7 @@ async function reviewDialog() {
   const all = (list) => h("button.link", { onclick: () => list.forEach((b) => (b.box.checked = true)) }, "Select all");
   const go = () => runJob("Syncing", "run_sync",
     { mode: state.mode, root: state.root, delete: boxes.filter((b) => b.box.checked).map((b) => b.r.rel),
-      moves: moves.filter((b) => b.box.checked).map((b) => b.m.from) }, syncResult);
+      moves: moves.filter((b) => b.box.checked).map((b) => b.m.from) }, syncResult, () => selectedVolume() && [ejectButton()]);
   dialog(`Sync to ${state.root}`, [
     backup ? h("p", {}, "First, new and changed files on the drive are backed up to ", h("b", {}, backup), ".")
       : h("div.note", {}, "No backup folder is set, so saved games on the drive are not backed up. ",
@@ -398,7 +406,8 @@ function syncResult(r) {
     h("p", {}, `Copied ${r.copied}, kept ${r.kept}` + (r.deleted ? `, deleted ${r.deleted}` : "") + (r.moved ? `, moved ${r.moved}` : "") + "."),
     b && h("p", {}, `Backup: ${b.new} new, ${b.changed.length} changed, ${b.unchanged} unchanged.`),
     b?.changed.length > 0 && [h("h3", {}, "Changed since the last backup (saved games?)"), h("ul.list", {}, b.changed.map((c) => h("li", {}, c)))],
-    h("p", {}, "Eject the drive before you unplug it."),
+    r.lists > 0 && h("p", {}, `Updated ${plural(r.lists, "swap list")}.`),
+    !selectedVolume() && h("p", {}, "Eject the drive before you unplug it."),
   ];
 }
 
@@ -406,7 +415,7 @@ let onJob = () => {};
 listen("job", (e) => onJob(e.payload));
 
 /** Run a long command with a progress dialog that cannot be closed until it ends. */
-async function runJob(title, command, args, result) {
+async function runJob(title, command, args, result, buttons = () => null) {
   const phase = h("p", {}, "Starting…"), bar = h("progress"), detail = h("p.dim.path", {}, "\u00a0"), warnings = h("div");
   const stop = h("button", { onclick: () => { stop.disabled = true; stop.textContent = "Stopping…"; invoke("cancel"); } }, "Cancel");
   onJob = (e) => {
@@ -417,7 +426,7 @@ async function runJob(title, command, args, result) {
   dialog(title, [phase, bar, detail, warnings], [command === "format_drive" ? null : stop].filter(Boolean), { locked: true });
   try {
     const r = await invoke(command, args);
-    dialog("Done", [result(r), warnings], [closeButton()]);
+    dialog("Done", [result(r), warnings], [buttons() ?? [], closeButton()].flat());
   } catch (e) {
     dialog("Stopped", [h("div.note.bad", {}, String(e)), warnings], [closeButton()]);
   }
@@ -426,7 +435,55 @@ async function runJob(title, command, args, result) {
   await loadPreview(true);
 }
 
+// ---------------------------------------------------------------- saved games
+
+/** "2026-12-30_193000" as a date in the user's own format. */
+function when(stamp) {
+  const m = /^(\d+)-(\d+)-(\d+)_(\d\d)(\d\d)(\d\d)/.exec(stamp);
+  return m ? new Date(m[1], m[2] - 1, m[3], m[4], m[5], m[6]).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : stamp;
+}
+
+async function restoreDialog(game) {
+  const { mode, root } = state;
+  const title = `Restore a save of ${game.title}`;
+  dialog(title, [h("p", {}, "Looking in the backup…")], [closeButton("Cancel")]);
+  let files;
+  try {
+    files = await invoke("history", { mode, root, game: game.id });
+  } catch (e) {
+    return showError(title, e);
+  }
+  if (!$("dialog").open) return; // cancelled
+  const row = (rel, v) => h("div.row.save", {},
+    h("span.path", {}, v.from === "current" ? "Last backup" : `Until ${when(v.from)}`, v.original && h("span.dim", {}, " · as it came from RomM")),
+    h("button", {
+      onclick: () => runJob("Restoring", "restore", { mode, root, game: game.id, rel, version: v },
+        () => h("p", {}, "The saved version is back on the drive. The one it replaced is in the backup.")),
+    }, "Restore"));
+  const found = files.filter((f) => f.versions.length);
+  dialog(title, [
+    found.length === 0 ? h("p", {}, "The backup has no other version of this game than the one on the drive.")
+      : h("p.dim", {}, "These versions differ from what is on the drive now. The date is when a newer version replaced it. What is on the drive now goes to the backup first, so you can always change back."),
+    found.map((f) => [h("h3", {}, f.rel.split("/").pop()), f.versions.map((v) => row(f.rel, v))]),
+  ], [closeButton()]);
+}
+
 // ---------------------------------------------------------------- drive tools
+
+const ejectButton = (root = state.root) => h("button", { onclick: () => eject(root) }, "Eject drive");
+
+async function eject(root) {
+  dialog("Ejecting", [h("p", {}, "Finishing up…")], [], { locked: true });
+  try {
+    await invoke("eject", { root });
+  } catch (e) {
+    return showError("The drive was not ejected", e);
+  }
+  if (state.root === root) state.root = "";
+  dialog("Ejected", [h("p", {}, "You can unplug the drive now.")], [closeButton()]);
+  await loadDrives();
+  await loadPreview(true);
+}
 
 function toolsDialog() {
   const row = (title, text, button) => h("div.row", {}, h("div.path", {}, h("b", {}, title), h("div.dim", {}, text)), button);
@@ -435,11 +492,12 @@ function toolsDialog() {
       ? "Set up a new card from the files of a working one, or restore a backup. Existing files stay as they are."
       : "Restore a backup. Existing files stay as they are.",
       h("button", { disabled: !state.root, onclick: copyDialog }, "Copy files…")),
-    h("h3", {}, "Format a drive"),
+    h("h3", {}, "Drives"),
     state.drives.length === 0 && h("p.dim", {}, "No USB stick or memory card found."),
     state.drives.map((d) => row(d.drive.name,
       [diskSize(d.drive.size), ...d.volumes.map((v) => `${v.volume.root} ${v.volume.label} ${v.volume.fs}`.trim())].join(" · "),
-      h("button", { onclick: () => formatDialog(d) }, "Format…"))),
+      [d.volumes.some((v) => v.volume.root) && ejectButton(d.volumes.find((v) => v.volume.root).volume.root),
+        h("button", { onclick: () => formatDialog(d) }, "Format…")])),
   ], [closeButton()]);
 }
 
@@ -487,6 +545,7 @@ function settingsDialog() {
   const say = (text, bad) => message.replaceChildren(h(bad ? "div.note.bad" : "div.note", {}, text));
   const draft = structuredClone(state.settings);
   const testkit = h("input", { type: "checkbox", checked: draft.testkit });
+  const option = (key) => h("input", { type: "checkbox", checked: draft[key], "data-setting": key, onchange: (e) => (draft[key] = e.target.checked) });
   const theme = h("select", { "data-setting": "theme", onchange: () => showTheme((draft.theme = theme.value)) },
     h("option", { value: "system" }, "Same as the system"), h("option", { value: "light" }, "Light"), h("option", { value: "dark" }, "Dark"));
   theme.value = draft.theme;
@@ -565,8 +624,12 @@ function settingsDialog() {
     h("h3", {}, "Folder layout"),
     layoutRow("gotek", "Lotus", ["Lotus (Disk 1 of 2).adf"]), layoutRow("pi1541", "Robocop", ["Robocop side A.d64"]),
     h("p.dim", {}, "Games that are already on a drive only move if you tick them in the review."),
+    h("h3", {}, "Pi1541 swap lists"),
+    h("div.row", {}, h("label.row", {}, option("swap_lists"), "Make a list for games with several disks. Choose it on the Pi1541 to change disks with its buttons")),
     h("h3", {}, "Amiga Test Kit"),
     h("div.row", {}, h("label.row", {}, testkit, "Add this free disk to Gotek sticks. It tests joysticks, memory and more")),
+    h("h3", {}, "New versions"),
+    h("div.row", {}, h("label.row", {}, option("updates"), `Look for a new version on GitHub at start. This is ${first.version}`)),
     message,
   ], [closeButton("Cancel"), go]);
   d.addEventListener("close", () => showTheme(state.settings.theme), { once: true }); // undo an unsaved theme
@@ -610,4 +673,5 @@ const first = await invoke("start");
 Object.assign(state, { settings: first.settings, hasToken: first.has_token, mode: first.settings.last_mode });
 showTheme(state.settings.theme);
 render();
+if (state.settings.updates) invoke("check_update").then((v) => { state.update = v; render(); }).catch(() => {}); // offline, perhaps
 await reload();

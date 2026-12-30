@@ -61,7 +61,8 @@ fn formats_a_virtual_disk() {
             std::fs::write(Path::new(&d.volumes[0].root).join("test.d64"), b"x").unwrap();
             assert!(drive::check_format(&d).is_err(), "has a disk image");
         }
-        sh("hdiutil", &["detach", "-force", &id]);
+        drive::macos::eject(&find()).unwrap();
+        assert!(!drive::macos::list_with(true).unwrap().iter().any(|d| d.id == id), "ejected");
         std::fs::remove_file(path).unwrap();
     }
 }
@@ -93,6 +94,14 @@ fn formats_a_virtual_disk() {
                 \"$((Get-Disk {n}).PartitionStyle) $($v.FileSystem) $($v.FileSystemLabel) $([int]($p.Size/1MB)) $([bool]$p.DriveLetter)\""));
             let want = if mb == 300 { "MBR FAT32 PI1541 29" } else { "MBR FAT32 PI1541 32000" };
             assert!(got.starts_with(want) && got.ends_with("True"), "{got}");
+        }
+        // A virtual disk cannot be ejected, but it can be locked, unless a file is open.
+        let root = format!("{}:\\", ps(&format!("(Get-Partition -DiskNumber {n}).DriveLetter")));
+        let open = std::fs::File::create(Path::new(&root).join("open.txt")).unwrap();
+        assert!(drive::windows::eject_volume(&root).unwrap_err().to_string().contains("in use"));
+        drop(open);
+        if let Err(e) = drive::windows::eject_volume(&root) {
+            assert!(!e.to_string().contains("in use"), "{e:#}");
         }
         println!("{mb} MB: formatted twice, now cleaning up");
         ps(&format!("Dismount-DiskImage '{file}' | Out-Null"));

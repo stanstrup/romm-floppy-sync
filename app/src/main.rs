@@ -4,13 +4,14 @@ mod settings;
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
+use floppy_core::backup::{History, Version};
 use floppy_core::drive::{self, Drive, Volume};
 use floppy_core::mode::{Layout, Mode};
 use floppy_core::picks::{self, GameView, Picks};
 use floppy_core::plan::{self, Index, Plan};
 use floppy_core::romm::{normalize_url, Collection, Rom, Romm};
 use floppy_core::sync::{self, DriveCheck, Outcome, Request};
-use floppy_core::{backup, Job};
+use floppy_core::{backup, update, Job};
 use serde::Serialize;
 use settings::Settings;
 use std::collections::{HashMap, HashSet};
@@ -257,6 +258,9 @@ struct VolumeView {
 #[tauri::command]
 async fn list_drives(app: AppHandle, mode: Mode) -> Result<Vec<DriveView>, String> {
     work(app, move |_, _| {
+        if std::env::var_os("ROMM_FLOPPY_SYNC_DIR").is_some() {
+            return Ok(vec![]); // tests must not see real drives
+        }
         let view = |drive: Drive| {
             let volumes = drive.volumes.iter().map(|v| {
                 let (problems, warnings) = drive::check(mode, &drive, v);
@@ -313,7 +317,10 @@ fn with_job<T>(app: &AppHandle, s: &State, f: impl FnOnce(&Job) -> Result<T>) ->
 async fn run_sync(app: AppHandle, mode: Mode, root: PathBuf, delete: Vec<String>, moves: Vec<String>) -> Result<Outcome, String> {
     work(app, move |app, s| {
         let (loaded, romm, dest) = (s.loaded(mode)?, s.romm()?, s.backup(mode));
-        let testkit = s.settings.lock().unwrap().testkit;
+        let (testkit, swap_lists) = {
+            let settings = s.settings.lock().unwrap();
+            (settings.testkit, settings.swap_lists)
+        };
         with_job(app, s, |job| {
             let check = sync::check_root(mode, &root, &loaded.roms, &loaded.picks);
             if let Some(p) = check.problems.first() {
@@ -321,10 +328,98 @@ async fn run_sync(app: AppHandle, mode: Mode, root: PathBuf, delete: Vec<String>
             }
             let request = Request {
                 mode, layout: s.layout(mode), root: &root, backup: dest.as_deref(), roms: &loaded.roms, picks: &loaded.picks,
-                delete: &delete, moves: &moves, testkit,
+                delete: &delete, moves: &moves, testkit, swap_lists,
             };
             sync::run(&romm, &request, job)
         })
+    })
+    .await
+}
+
+/// What is needed to find a game's files in the backup.
+struct Saves {
+    dest: PathBuf,
+    /// Path below the root of the drive, earlier places, and RomM's checksum.
+    files: Vec<(String, Vec<String>, String)>,
+}
+
+impl Saves {
+    fn find(s: &State, mode: Mode, root: &Path, game: i64) -> Result<Saves> {
+        let dest = s.backup(mode).context("Choose a backup folder in Settings first.")?;
+        if !root.is_dir() {
+            bail!("{} is not there. Is the drive still connected?", root.display());
+        }
+        let loaded = s.loaded(mode)?;
+        let mut index = Index::scan(mode, root, Some(&dest))?;
+        let plan = plan::make(mode, s.layout(mode), &loaded.roms, &loaded.picks, &mut index);
+        let ticked = plan.kept.iter().map(|k| k.file_id).collect();
+        let places = plan::places(mode, &loaded.roms, &ticked);
+        let files = plan.kept.iter().filter(|k| k.rom_id == game).map(|k| {
+            let rel = index.from_root(&k.rel);
+            let earlier = places.get(&k.file_id).into_iter().flatten().map(|p| index.from_root(p)).collect();
+            let sha1 = plan.manifest.files.get(&rel).cloned().unwrap_or_default();
+            (rel, earlier, sha1)
+        });
+        Ok(Saves { dest, files: files.collect() })
+    }
+
+    fn history(&self, root: &Path) -> Result<Vec<History>> {
+        let all: Result<Vec<_>> =
+            self.files.iter().map(|(rel, places, sha1)| backup::history(root, &self.dest, rel, places, sha1)).collect();
+        Ok(all?.into_iter().flatten().collect())
+    }
+}
+
+/// Other versions of a game's disks that are in the backup.
+#[tauri::command]
+async fn history(app: AppHandle, mode: Mode, root: PathBuf, game: i64) -> Result<Vec<History>, String> {
+    work(app, move |_, s| Saves::find(s, mode, &root, game)?.history(&root)).await
+}
+
+/// Put a version from the backup on the drive.
+#[tauri::command]
+async fn restore(app: AppHandle, mode: Mode, root: PathBuf, game: i64, rel: String, version: Version) -> Result<(), String> {
+    work(app, move |app, s| {
+        with_job(app, s, |job| {
+            job.phase("Restoring");
+            let saves = Saves::find(s, mode, &root, game)?;
+            // Only what the backup really has for this game.
+            let known = saves.history(&root)?.into_iter().any(|h| h.rel == rel && h.versions.contains(&version));
+            if !known {
+                bail!("This version is not in the backup any more.");
+            }
+            backup::restore(&root, &saves.dest, &rel, &version)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn eject(app: AppHandle, root: String) -> Result<(), String> {
+    work(app, move |_, s| {
+        s.exclusive(|| {
+            let _reading = s.index.lock().unwrap(); // wait until nothing reads the drive
+            drive::eject(&root)
+        })
+    })
+    .await
+}
+
+/// The newest version, if it is newer than this one.
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
+    work(app, |_, _| {
+        let url = std::env::var("ROMM_FLOPPY_SYNC_RELEASES"); // for tests
+        update::check(url.as_deref().unwrap_or(update::RELEASES), env!("CARGO_PKG_VERSION"))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn open_releases(app: AppHandle) -> Result<(), String> {
+    work(app, |app, _| {
+        app.opener().open_url("https://github.com/stanstrup/romm-floppy-sync/releases", None::<&str>)?;
+        Ok(())
     })
     .await
 }
@@ -383,7 +478,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             start, save_settings, connect, open_token_page, load_games, set_picks, cover, list_drives,
-            preview, run_sync, copy_to_drive, cancel, check_format, format_drive, pick_folder
+            preview, run_sync, copy_to_drive, cancel, check_format, format_drive, pick_folder,
+            history, restore, eject, check_update, open_releases
         ])
         .run(tauri::generate_context!())
         .expect("the window could not be opened");

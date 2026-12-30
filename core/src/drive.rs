@@ -131,6 +131,12 @@ pub fn format(expected: &Drive, label: &str, typed: &str) -> Result<()> {
     os::format(&drive, label)
 }
 
+/// Finish writing and let go of the drive, so that it can be unplugged.
+pub fn eject(root: &str) -> Result<()> {
+    let drive = list()?.into_iter().find(|d| !root.is_empty() && d.volumes.iter().any(|v| v.root == root));
+    os::eject(&drive.context("The drive is not there any more.")?)
+}
+
 /// USB sticks and memory cards. Never a disk the system runs from.
 pub fn list() -> Result<Vec<Drive>> {
     let mut drives = os::list()?;
@@ -219,6 +225,54 @@ pub mod windows {
             Err(_) if !text.is_empty() => bail!("Formatting failed: {}", text.trim()),
             Err(_) => bail!("Formatting was not allowed, or failed. Nothing was erased if you chose No."),
         }
+    }
+
+    /// Lock, dismount and eject one volume, such as `F:\\`. Needs no administrator rights for
+    /// removable drives.
+    #[cfg(windows)]
+    pub fn eject_volume(root: &str) -> Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Ioctl::{
+            FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, IOCTL_STORAGE_EJECT_MEDIA, IOCTL_STORAGE_MEDIA_REMOVAL,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        let path = format!(r"\\.\{}", root.trim_end_matches('\\'));
+        let volume = std::fs::OpenOptions::new().read(true).write(true).open(path)
+            .context("Windows did not allow it. Use the eject icon in the taskbar")?;
+        let control = |code: u32, input: &[u8]| {
+            let mut returned = 0;
+            // SAFETY: the handle and the buffers outlive the call, which is not overlapped.
+            unsafe {
+                DeviceIoControl(volume.as_raw_handle(), code, input.as_ptr().cast(), input.len() as u32,
+                    std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut()) != 0
+            }
+        };
+        volume.sync_all().context("Not everything could be written to the drive")?;
+        // Virus scanners and Explorer often look at new files for a moment.
+        let locked = (0..25).any(|i| {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            control(FSCTL_LOCK_VOLUME, &[])
+        });
+        if !locked {
+            bail!("{root} is in use by another program. Close it and try again.");
+        }
+        let allow = [0u8]; // PREVENT_MEDIA_REMOVAL: false
+        let done = control(FSCTL_DISMOUNT_VOLUME, &[]) && {
+            control(IOCTL_STORAGE_MEDIA_REMOVAL, &allow);
+            control(IOCTL_STORAGE_EJECT_MEDIA, &[])
+        };
+        if !done {
+            bail!("Windows could not eject {root}. Use the eject icon in the taskbar.");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn eject(drive: &Drive) -> Result<()> {
+        drive.volumes.iter().filter(|v| !v.root.is_empty()).try_for_each(|v| eject_volume(&v.root))
     }
 
     /// Run a script without asking for rights. For tests.
@@ -351,6 +405,17 @@ sync
         let _ = run(Command::new("udisksctl").args(["mount", "--no-user-interaction", "-b", &part]));
         Ok(())
     }
+
+    pub fn eject(drive: &Drive) -> Result<()> {
+        for v in drive.volumes.iter().filter(|v| !v.root.is_empty()) {
+            let part = run(Command::new("findmnt").args(["-n", "-o", "SOURCE", "--mountpoint", &v.root]))?;
+            run(Command::new("udisksctl").args(["unmount", "-b", part.trim()])).context("Could not eject the drive")?;
+        }
+        // Built-in card readers cannot be switched off, and do not need to be.
+        let dev = format!("/dev/{}", drive.id);
+        let _ = run(Command::new("udisksctl").args(["power-off", "--no-user-interaction", "-b", &dev]));
+        Ok(())
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -439,6 +504,11 @@ pub mod macos {
             args.push("R");
         }
         run(Command::new("diskutil").args(args)).context("Formatting failed")?;
+        Ok(())
+    }
+
+    pub fn eject(drive: &Drive) -> Result<()> {
+        run(Command::new("diskutil").args(["eject", &drive.id])).context("Could not eject the drive")?;
         Ok(())
     }
 }

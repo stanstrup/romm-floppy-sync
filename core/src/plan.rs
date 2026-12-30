@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 pub struct Manifest {
     /// Path below the root of the drive, and RomM's checksum of the file.
     pub files: BTreeMap<String, String>,
+    /// Swap lists that this program made, and the checksum of each.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lists: BTreeMap<String, String>,
 }
 
 impl Manifest {
@@ -299,6 +302,22 @@ impl Matcher<'_> {
     }
 }
 
+/// Where each file would be in every layout, by file id.
+pub fn places(mode: Mode, roms: &[Rom], ticked: &HashSet<i64>) -> HashMap<i64, Vec<String>> {
+    let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+    for layout in Layout::all() {
+        // With folders for several files, the place depends on how many were ticked at the time.
+        let now = targets(mode, layout, roms, &|_, f| ticked.contains(&f.id));
+        for t in now.into_iter().chain(targets(mode, layout, roms, &|_, _| true)) {
+            let places = out.entry(t.file.id).or_default();
+            if !places.contains(&t.rel) {
+                places.push(t.rel);
+            }
+        }
+    }
+    out
+}
+
 pub fn make(mode: Mode, layout: Layout, roms: &[Rom], picks: &Picks, index: &mut Index) -> Plan {
     let chosen: HashMap<i64, HashSet<i64>> =
         roms.iter().map(|r| (r.id, selected(mode, r, picks))).collect();
@@ -306,17 +325,8 @@ pub fn make(mode: Mode, layout: Layout, roms: &[Rom], picks: &Picks, index: &mut
     let ticked_ids: HashSet<i64> = ticked.iter().map(|t| t.file.id).collect();
     let mut plan = Plan::default();
     let free = index.files.clone();
-    let mut elsewhere: HashMap<i64, Vec<String>> = HashMap::new();
-    for other in Layout::all() {
-        // With folders for several files, the place depends on how many were ticked at the time.
-        let now = targets(mode, other, roms, &|_, f| ticked_ids.contains(&f.id));
-        for t in now.into_iter().chain(targets(mode, other, roms, &|_, _| true)) {
-            let places = elsewhere.entry(t.file.id).or_default();
-            if !places.contains(&t.rel) {
-                places.push(t.rel);
-            }
-        }
-    }
+    plan.manifest.lists = index.manifest.lists.clone();
+    let elsewhere = places(mode, roms, &ticked_ids);
     let mut m = Matcher { index, free, elsewhere };
     let (kept, missing) = m.run(ticked, true);
 
