@@ -81,7 +81,7 @@ async function shot(name) {
   await js("document.activeElement?.blur()");
   await sleep(500);
   const { data } = await cdp("Page.captureScreenshot", { format: "png" });
-  fs.writeFileSync(path.join(repo, "docs", `${name}.png`), Buffer.from(data, "base64"));
+  fs.writeFileSync(path.join(repo, process.env.UI_TEST_SHOTS ?? "docs", `${name}.png`), Buffer.from(data, "base64"));
 }
 const theme = (value) => cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
 
@@ -163,6 +163,22 @@ try {
   await click("Back to default");
   await until(`document.getElementById("summary").textContent.startsWith("1 file to copy")`);
   assert.equal(mock.notes.length, 1, "the note is gone again");
+
+  console.log("another folder layout");
+  await click("Settings"); await until(`document.querySelector("dialog[open] [data-layout=gotek]")`);
+  await js(`const s = document.querySelector("[data-layout=gotek]"); s.value = "several"; s.dispatchEvent(new Event("change")); document.querySelector("[data-letters=gotek]").click()`);
+  assert.match(await text("dialog"), /Example: L\/Lotus\/Lotus \(Disk 1 of 2\).adf and T\/Tapper.adf/);
+  await click("Save", `document.querySelector("dialog")`);
+  await until(`!document.querySelector("dialog[open]") && document.getElementById("summary").textContent.includes("10 in another place")`);
+  await click("Review and sync"); await until(`document.querySelector("dialog[open] h2")?.textContent.startsWith("Sync to")`);
+  await click("Select all", `document.querySelector("dialog")`);
+  await shot("layout");
+  await click("Back up and sync");
+  await until(`document.querySelector("dialog h2").textContent === "Done"`);
+  assert.match(await text("dialog"), /Copied 1, kept 10, moved 10/);
+  assert.ok(fs.existsSync(path.join(dirs.gotek, "G/Glacier Golf (1993)(Polar Bit).adf")));
+  assert.ok(fs.existsSync(path.join(dirs.gotek, "M/Moss Keeper")) && !fs.existsSync(path.join(dirs.gotek, "Moss Keeper")));
+  await click("Close", `document.querySelector("dialog")`);
 
   console.log("pi1541");
   await click("C64");

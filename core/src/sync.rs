@@ -1,10 +1,10 @@
 //! The sync itself: backup, deletions the user asked for, and new games.
 
-use crate::files::{exists, install, join, walk, write_new};
-use crate::mode::Mode;
+use crate::files::{exists, install, join, rename_new, walk, write_new};
+use crate::mode::{Layout, Mode};
 use crate::names::suffix;
 use crate::picks::Picks;
-use crate::plan::{self, Index, Manifest, Plan, Removable};
+use crate::plan::{self, Index, Manifest, Move, Plan, Removable};
 use crate::romm::{Rom, Romm};
 use crate::{backup, testkit, Job};
 use anyhow::{bail, Context, Result};
@@ -29,12 +29,15 @@ const ROM_1581: &str = "1581-rom.318045-02.bin";
 
 pub struct Request<'a> {
     pub mode: Mode,
+    pub layout: Layout,
     pub root: &'a Path,
     pub backup: Option<&'a Path>,
     pub roms: &'a [Rom],
     pub picks: &'a Picks,
     /// Paths from [`Plan::removable`] that the user ticked.
     pub delete: &'a [String],
+    /// Paths from [`Plan::moves`] that the user ticked.
+    pub moves: &'a [String],
     pub testkit: bool,
 }
 
@@ -43,6 +46,7 @@ pub struct Outcome {
     pub copied: usize,
     pub kept: usize,
     pub deleted: usize,
+    pub moved: usize,
     pub failed: Vec<String>,
     pub backup: Option<backup::Summary>,
 }
@@ -61,7 +65,7 @@ pub fn run(romm: &Romm, req: &Request, job: &Job) -> Result<Outcome> {
 
     job.phase("Comparing");
     let mut index = Index::scan(req.mode, req.root, req.backup)?;
-    let plan = plan::make(req.mode, req.roms, req.picks, &mut index);
+    let plan = plan::make(req.mode, req.layout, req.roms, req.picks, &mut index);
     out.kept = plan.kept.len();
     let mut manifest = plan.manifest.clone();
     let result = change(romm, req, job, &plan, &index, &mut manifest, &mut out);
@@ -82,6 +86,23 @@ fn change(romm: &Romm, req: &Request, job: &Job, plan: &Plan, index: &Index,
                 out.deleted += 1;
             }
         }
+    }
+
+    let moves: Vec<&Move> = plan.moves.iter().filter(|m| req.moves.contains(&m.from)).collect();
+    if !moves.is_empty() {
+        job.phase("Moving games");
+    }
+    for m in moves {
+        let (from, to) = (index.from_root(&m.from), index.from_root(&m.to));
+        if let Err(e) = move_file(req, &from, &to) {
+            job.warn(format!("Could not move {}, so it stays where it is: {e:#}", m.from));
+            continue;
+        }
+        if let Some(sha1) = manifest.files.remove(&from) {
+            manifest.files.insert(to, sha1);
+        }
+        job.log(format!("Moved {} to {}", m.from, m.to));
+        out.moved += 1;
     }
 
     // Not known for every kind of drive. Then a full one shows up when a file cannot be written.
@@ -140,6 +161,35 @@ fn change(romm: &Romm, req: &Request, job: &Job, plan: &Plan, index: &Index,
     Ok(())
 }
 
+/// Remove a folder and those above it while they are empty, up to `top`.
+fn remove_empty(folder: Option<&Path>, top: &Path) {
+    let mut dir: Option<PathBuf> = folder.map(Path::to_path_buf);
+    while let Some(d) = dir.filter(|d| d != top && d.starts_with(top)) {
+        if fs::remove_dir(&d).is_err() {
+            break; // not empty
+        }
+        dir = d.parent().map(Path::to_path_buf);
+    }
+}
+
+/// Move a file or an unpacked zip, here and in the backup, which mirrors the drive.
+fn move_file(req: &Request, from: &str, to: &str) -> Result<()> {
+    let one = |root: &Path| -> Result<()> {
+        let (from, to) = (join(root, from), join(root, to));
+        fs::create_dir_all(to.parent().context("no folder")?)?;
+        let result = rename_new(&from, &to);
+        let games = req.mode.games_path(root);
+        remove_empty(if result.is_ok() { from.parent() } else { to.parent() }, &games);
+        result
+    };
+    one(req.root)?;
+    if let Some(dest) = req.backup {
+        // If this fails, the next backup simply makes a new copy.
+        let _ = one(&dest.join("current"));
+    }
+    Ok(())
+}
+
 /// Delete a file or an unpacked zip, but only if the backup has identical copies.
 fn delete(req: &Request, dest: &Path, index: &Index, r: &Removable, job: &Job) -> Result<bool> {
     let rel = index.from_root(&r.rel);
@@ -156,16 +206,8 @@ fn delete(req: &Request, dest: &Path, index: &Index, r: &Removable, job: &Job) -
     for f in &files {
         fs::remove_file(join(req.root, f)).with_context(|| format!("Cannot delete {f}"))?;
     }
-    // Then folders that are now empty, up to the games folder. remove_dir refuses others.
-    let games = req.mode.games_path(req.root);
-    let mut dir: Option<PathBuf> =
-        if path.is_dir() { Some(path) } else { path.parent().map(Path::to_path_buf) };
-    while let Some(d) = dir.filter(|d| *d != games && d.starts_with(&games)) {
-        if fs::remove_dir(&d).is_err() {
-            break;
-        }
-        dir = d.parent().map(Path::to_path_buf);
-    }
+    let folder = if path.is_dir() { Some(path.as_path()) } else { path.parent() };
+    remove_empty(folder, &req.mode.games_path(req.root));
     job.log(format!("Deleted {}", r.rel));
     Ok(true)
 }

@@ -12,7 +12,42 @@ pub enum Mode {
     Pi1541,
 }
 
+/// When a game gets a folder of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Folders {
+    Never,
+    Always,
+    /// Only if several of its files are ticked.
+    Several,
+}
+
+/// How games are arranged on the drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Layout {
+    pub folders: Folders,
+    /// Put everything in folders by the first letter of the game.
+    #[serde(default)]
+    pub letters: bool,
+}
+
+impl Layout {
+    pub fn all() -> impl Iterator<Item = Layout> {
+        [Folders::Never, Folders::Always, Folders::Several]
+            .into_iter()
+            .flat_map(|folders| [false, true].map(|letters| Layout { folders, letters }))
+    }
+}
+
 impl Mode {
+    pub fn default_layout(self) -> Layout {
+        let folders = match self {
+            Mode::Gotek => Folders::Always,
+            Mode::Pi1541 => Folders::Several,
+        };
+        Layout { folders, letters: false }
+    }
+
     /// Files the emulator can load as they are.
     pub fn images(self) -> &'static [&'static str] {
         match self {

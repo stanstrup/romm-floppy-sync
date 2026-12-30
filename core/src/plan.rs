@@ -1,7 +1,7 @@
 //! Compares the picked versions with what is on the drive.
 
 use crate::files::{is_system, join, walk, MANIFEST, PART};
-use crate::mode::Mode;
+use crate::mode::{Folders, Layout, Mode};
 use crate::names::{game_folders, is_generic, safe, split_ext, suffix};
 use crate::picks::{playable, selected, Picks};
 use crate::romm::{sha1_hex, Rom, RomFile};
@@ -103,9 +103,16 @@ pub struct Target<'a> {
     pub rel: String,
 }
 
-/// Where each file goes. On the Gotek every game has a folder. On the Pi1541 only games with
-/// several files have one.
-pub fn targets<'a>(mode: Mode, roms: &'a [Rom], wanted: &dyn Fn(&Rom, &RomFile) -> bool) -> Vec<Target<'a>> {
+/// The folder for a game's first letter. Digits and everything else share one.
+fn letter(folder: &str) -> String {
+    match folder.chars().next() {
+        Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase().to_string(),
+        _ => "#".into(),
+    }
+}
+
+/// Where each file goes.
+pub fn targets<'a>(mode: Mode, layout: Layout, roms: &'a [Rom], wanted: &dyn Fn(&Rom, &RomFile) -> bool) -> Vec<Target<'a>> {
     let folders = game_folders(mode, roms);
     let mut used: HashSet<String> = HashSet::new();
     let mut out = vec![];
@@ -114,28 +121,35 @@ pub fn targets<'a>(mode: Mode, roms: &'a [Rom], wanted: &dyn Fn(&Rom, &RomFile) 
     for rom in roms {
         let folder = &folders[&rom.id];
         let all = playable(mode, rom);
-        // Names on the Gotek do not depend on the picks, so they stay the same.
-        let files: Vec<&RomFile> = match mode {
-            Mode::Gotek => all,
-            Mode::Pi1541 => all.into_iter().filter(|f| wanted(rom, f)).collect(),
+        // Where possible, names do not depend on the picks, so that they stay the same.
+        let files: Vec<&RomFile> = match layout.folders {
+            Folders::Never | Folders::Always => all,
+            Folders::Several => all.into_iter().filter(|f| wanted(rom, f)).collect(),
         };
+        let several = files.len() > 1;
         for &file in &files {
             let name = safe(&file.file_name);
             let (stem, ext) = split_ext(&name);
-            let ext = match ext.to_lowercase().as_str() {
-                ".zip" => "", // becomes a folder
-                ".adz" => ".adf",
+            let ext = match (mode, ext.to_lowercase().as_str()) {
+                (Mode::Gotek, ".zip") => "", // becomes a folder
+                (Mode::Gotek, ".adz") => ".adf",
                 _ => ext,
             };
-            let stem = match mode {
-                Mode::Gotek => format!("{folder}/{}", stem.trim_end_matches(['.', ' '])),
-                Mode::Pi1541 if files.len() > 1 => format!("{folder}/{stem}"),
-                Mode::Pi1541 if is_generic(stem) => folder.clone(),
-                Mode::Pi1541 => stem.to_string(),
+            let stem = if mode == Mode::Gotek { stem.trim_end_matches(['.', ' ']) } else { stem };
+            let mut path = match layout.folders {
+                Folders::Always => format!("{folder}/{stem}"),
+                Folders::Several if several => format!("{folder}/{stem}"),
+                // Without a folder, a name like "Disk1" does not say which game it is.
+                _ if !is_generic(stem) => stem.to_string(),
+                _ if several => format!("{folder} {stem}"),
+                _ => folder.clone(),
             };
-            let mut rel = format!("{stem}{ext}");
+            if layout.letters {
+                path = format!("{}/{path}", letter(folder));
+            }
+            let mut rel = format!("{path}{ext}");
             if used.contains(&rel.to_lowercase()) {
-                rel = format!("{stem} ({}){ext}", file.id);
+                rel = format!("{path} ({}){ext}", file.id);
             }
             used.insert(rel.to_lowercase());
             if wanted(rom, file) {
@@ -171,11 +185,19 @@ pub struct Removable {
     pub file_id: Option<i64>,
 }
 
+/// A file that is on the drive, but not where the layout puts it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Move {
+    pub from: String,
+    pub to: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Plan {
     pub copy: Vec<Copy>,
     pub copy_size: u64,
     pub kept: Vec<Kept>,
+    pub moves: Vec<Move>,
     pub removable: Vec<Removable>,
     /// Files that did not come from RomM. Never deleted.
     pub own: Vec<String>,
@@ -186,6 +208,8 @@ pub struct Plan {
 struct Matcher<'a> {
     index: &'a mut Index,
     free: BTreeMap<String, String>,
+    /// Where files would be in the other layouts, by file id.
+    elsewhere: HashMap<i64, Vec<String>>,
 }
 
 impl Matcher<'_> {
@@ -233,7 +257,22 @@ impl Matcher<'_> {
             let paths = known.get(&t.file.sha1()?.to_lowercase())?;
             paths.iter().find_map(|rel| m.take(rel, is_zip(t)))
         });
-        // 3. By its contents, now or in an earlier backup.
+        // 3. Where another layout puts it. Games that save do not change the size of a disk.
+        let left = step(self, left, &mut |m, t| {
+            let ext = suffix(&t.file.file_name);
+            let plain = !matches!(ext.as_str(), ".zip" | ".adz");
+            m.elsewhere.get(&t.file.id).cloned()?.iter().find_map(|rel| {
+                if plain {
+                    let real = m.free.get(&rel.to_lowercase())?;
+                    let size = fs::metadata(join(&m.index.base, real)).ok()?.len();
+                    if size != t.file.file_size_bytes {
+                        return None;
+                    }
+                }
+                m.take(rel, ext == ".zip")
+            })
+        });
+        // 4. By its contents, now or in an earlier backup.
         let left = step(self, left, &mut |m, t| {
             let sha1 = t.file.sha1()?;
             if !matches!(suffix(&t.file.file_name).as_str(), ".zip" | ".adz") {
@@ -246,7 +285,7 @@ impl Matcher<'_> {
         if !by_name {
             return (found, left);
         }
-        // 4. By a name that says which game it is: a disk that changed before the first backup.
+        // 5. By a name that says which game it is: a disk that changed before the first backup.
         let left = step(self, left, &mut |m, t| {
             let name = safe(&t.file.file_name).to_lowercase();
             if is_generic(split_ext(&name).0) {
@@ -260,34 +299,38 @@ impl Matcher<'_> {
     }
 }
 
-pub fn make(mode: Mode, roms: &[Rom], picks: &Picks, index: &mut Index) -> Plan {
+pub fn make(mode: Mode, layout: Layout, roms: &[Rom], picks: &Picks, index: &mut Index) -> Plan {
     let chosen: HashMap<i64, HashSet<i64>> =
         roms.iter().map(|r| (r.id, selected(mode, r, picks))).collect();
-    let ticked = targets(mode, roms, &|r, f| chosen[&r.id].contains(&f.id));
+    let ticked = targets(mode, layout, roms, &|r, f| chosen[&r.id].contains(&f.id));
     let ticked_ids: HashSet<i64> = ticked.iter().map(|t| t.file.id).collect();
     let mut plan = Plan::default();
     let free = index.files.clone();
-    let mut m = Matcher { index, free };
-    let (kept, missing) = m.run(ticked, true);
-
-    // Versions that are not ticked but on the drive. On the Pi1541 the place of a file depends
-    // on how many are ticked, so look in both.
-    let mut left = targets(mode, roms, &|_, f| !ticked_ids.contains(&f.id));
-    let mut unticked = vec![];
-    if mode == Mode::Pi1541 {
-        let everywhere = targets(mode, roms, &|_, _| true);
-        for t in everywhere.into_iter().filter(|t| !ticked_ids.contains(&t.file.id)) {
-            if let Some(rel) = m.take(&t.rel, false) {
-                left.retain(|l| l.file.id != t.file.id);
-                unticked.push((t, rel));
+    let mut elsewhere: HashMap<i64, Vec<String>> = HashMap::new();
+    for other in Layout::all() {
+        // With folders for several files, the place depends on how many were ticked at the time.
+        let now = targets(mode, other, roms, &|_, f| ticked_ids.contains(&f.id));
+        for t in now.into_iter().chain(targets(mode, other, roms, &|_, _| true)) {
+            let places = elsewhere.entry(t.file.id).or_default();
+            if !places.contains(&t.rel) {
+                places.push(t.rel);
             }
         }
     }
-    unticked.extend(m.run(left, false).0);
+    let mut m = Matcher { index, free, elsewhere };
+    let (kept, missing) = m.run(ticked, true);
+
+    // Versions that are not ticked but on the drive.
+    let others = targets(mode, layout, roms, &|_, f| !ticked_ids.contains(&f.id));
+    let (unticked, _) = m.run(others, false);
 
     let sha1 = |f: &RomFile| f.sha1().unwrap_or("").to_string();
     for (t, rel) in kept {
         plan.manifest.files.insert(m.index.from_root(&rel), sha1(t.file));
+        // A difference in case only is the same place on FAT32.
+        if !rel.eq_ignore_ascii_case(&t.rel) {
+            plan.moves.push(Move { from: rel.clone(), to: t.rel });
+        }
         plan.kept.push(Kept { rom_id: t.rom.id, file_id: t.file.id, rel });
     }
     for t in missing {

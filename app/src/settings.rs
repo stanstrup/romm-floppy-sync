@@ -1,7 +1,7 @@
 //! Settings in a file, and the token in the system's password store.
 
 use anyhow::{Context, Result};
-use floppy_core::mode::Mode;
+use floppy_core::mode::{Layout, Mode};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
@@ -13,6 +13,8 @@ pub struct ModeSettings {
     pub backup: Option<PathBuf>,
     /// A folder used instead of a drive.
     pub folder: Option<PathBuf>,
+    /// How games are arranged. Always filled in after loading.
+    pub layout: Option<Layout>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,7 +60,10 @@ impl Settings {
 
     pub fn load(app: &AppHandle) -> Settings {
         let data = file(app).and_then(|f| Ok(std::fs::read(f)?));
-        data.ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
+        let mut s: Settings = data.ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+        s.gotek.layout.get_or_insert(Mode::Gotek.default_layout());
+        s.pi1541.layout.get_or_insert(Mode::Pi1541.default_layout());
+        s
     }
 
     pub fn save(&self, app: &AppHandle) -> Result<()> {

@@ -14,6 +14,7 @@ backs up your saved games on the way. For Windows, Linux and macOS.
   start unticked, with the reason shown.
 - **Saves are safe.** Disks on the drive are never overwritten, and changed ones are backed up
   before every sync.
+- **Your folder layout.** Flat, a folder per game, or by first letter.
 - **Your own files stay.** Games that did not come from RomM are listed and left alone.
 
 <details>
@@ -23,6 +24,7 @@ backs up your saved games on the way. For Windows, Linux and macOS.
 |---|---|
 | ![The C64 mode](docs/pi1541.png) | ![The review before a sync](docs/review.png) |
 | ![Dark theme](docs/gotek-dark.png) | ![Settings](docs/settings.png) |
+| ![Moving games to another folder layout](docs/layout.png) | |
 
 The games in the screenshots are invented.
 </details>
@@ -70,6 +72,25 @@ name per line. You can also write the note by hand, and use `*` and `?`:
 
 **Back to default** removes the note.
 
+### Folder layout
+
+Choose in **Settings** how games are arranged on each drive:
+
+| Layout | One file | Several files |
+|---|---|---|
+| Flat, no game folders | `Tapper.d64` | `Robocop side A.d64` |
+| A folder for every game | `Tapper/Tapper.d64` | `Robocop/Robocop side A.d64` |
+| A folder for games with several files | `Tapper.d64` | `Robocop/Robocop side A.d64` |
+
+**Group by first letter** works with all three, as in `T/Tapper.d64`. Games that start with anything
+but A to Z go in `#`.
+
+- Without a folder, a file with a name like `Disk1.d64` also gets the name of the game.
+- An unpacked `.zip` is always a folder.
+
+If you change the layout, games that are already on the drive stay where they are and are not copied
+again. To move them, tick them in the review. They are moved in the backup too.
+
 ### Deleting
 
 Versions you untick and games you remove from the collection stay on the drive until you tick them
@@ -90,7 +111,8 @@ drive, use **Drive tools > Copy files** and choose the folder `current`.
 
 | | Gotek | Pi1541 |
 |---|---|---|
-| Games go in | A folder per game | `1541/games`, with a folder for games with several files |
+| Games go in | The root of the drive | `1541/games` |
+| Default layout | A folder for every game | A folder for games with several files |
 | Copied | `.adf`, `.hfe`, `.img` and other images FlashFloppy reads | `.d64`, `.g64`, `.nib`, `.nbz`, `.t64`, `.d81`, `.prg` |
 | Unpacked | `.adz`, `.zip` | |
 | Not supported | `.dms`, `.ipf`, `.7z`, `.rar`, `.lha`, … | `.crt`, `.tap`, `.d71`, archives |

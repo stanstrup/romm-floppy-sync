@@ -324,6 +324,7 @@ function render() {
   $("summary").textContent = !state.games ? "" : !state.root ? "Choose a drive to see what is missing."
     : !plan ? "Reading the drive…"
     : [`${plural(plan.copy.length, "file")} to copy (${size(plan.copy_size)})`, `${plan.kept.length} already on the drive`,
+       plan.moves.length && `${plan.moves.length} in another place`,
        plan.removable.length && `${plan.removable.length} no longer needed`].filter(Boolean).join(" · ");
   $("sync").disabled = !plan || problems() > 0;
   $("tools").disabled = !state.root && !state.drives.length;
@@ -338,19 +339,26 @@ async function reviewDialog() {
   if (!state.preview || problems()) return;
   const { plan, backup } = state.preview;
   const boxes = plan.removable.map((r) => ({ r, box: h("input", { type: "checkbox", disabled: !backup }) }));
+  const moves = plan.moves.map((m) => ({ m, box: h("input", { type: "checkbox" }) }));
   const names = (items) => h("ul.list", {}, items.map((i) => h("li", {}, i)));
-  const all = h("button.link", { onclick: () => boxes.forEach((b) => (b.box.checked = true)) }, "Select all");
+  const all = (list) => h("button.link", { onclick: () => list.forEach((b) => (b.box.checked = true)) }, "Select all");
   const go = () => runJob("Syncing", "run_sync",
-    { mode: state.mode, root: state.root, delete: boxes.filter((b) => b.box.checked).map((b) => b.r.rel) }, syncResult);
+    { mode: state.mode, root: state.root, delete: boxes.filter((b) => b.box.checked).map((b) => b.r.rel),
+      moves: moves.filter((b) => b.box.checked).map((b) => b.m.from) }, syncResult);
   dialog(`Sync to ${state.root}`, [
     backup ? h("p", {}, "First, new and changed files on the drive are backed up to ", h("b", {}, backup), ".")
       : h("div.note", {}, "No backup folder is set, so saved games on the drive are not backed up. ",
           h("button.link", { onclick: settingsDialog }, "Choose one in Settings")),
     h("h3", {}, plan.copy.length ? `Copy ${plural(plan.copy.length, "file")} (${size(plan.copy_size)})` : "Nothing to copy"),
     plan.copy.length > 0 && names(plan.copy.map((c) => c.rel)),
+    moves.length > 0 && [
+      h("h3", {}, `Not where your folder layout puts them (${moves.length})`),
+      h("p.dim", {}, "Tick what to move. The rest stays where it is and keeps working. ", all(moves)),
+      h("ul.list", {}, moves.map(({ m, box }) => h("li", {}, h("label", {}, box, h("span.path", {}, `${m.from} → ${m.to}`))))),
+    ],
     boxes.length > 0 && [
       h("h3", {}, `No longer needed (${boxes.length})`),
-      h("p.dim", {}, backup ? "Tick what to delete from the drive. It is only deleted if the backup has an identical copy. " : "Deleting needs a backup folder.", backup && all),
+      h("p.dim", {}, backup ? "Tick what to delete from the drive. It is only deleted if the backup has an identical copy. " : "Deleting needs a backup folder.", backup && all(boxes)),
       h("ul.list", {}, boxes.map(({ r, box }) => h("li", {}, h("label", {}, box, h("span.path", {}, r.rel), h("span.chip", {}, r.why))))),
     ],
     plan.own.length > 0 && [
@@ -365,7 +373,7 @@ function syncResult(r) {
   const b = r.backup;
   return [
     r.failed.length > 0 && h("div.note.bad", {}, `${plural(r.failed.length, "file")} could not be copied. Sync again to retry.`),
-    h("p", {}, `Copied ${r.copied}, kept ${r.kept}` + (r.deleted ? `, deleted ${r.deleted}` : "") + "."),
+    h("p", {}, `Copied ${r.copied}, kept ${r.kept}` + (r.deleted ? `, deleted ${r.deleted}` : "") + (r.moved ? `, moved ${r.moved}` : "") + "."),
     b && h("p", {}, `Backup: ${b.new} new, ${b.changed.length} changed, ${b.unchanged} unchanged.`),
     b?.changed.length > 0 && [h("h3", {}, "Changed since the last backup (saved games?)"), h("ul.list", {}, b.changed.map((c) => h("li", {}, c)))],
     h("p", {}, "Eject the drive before you unplug it."),
@@ -473,6 +481,24 @@ function settingsDialog() {
     };
     return h("div.row", {}, h("b", {}, EMULATOR[mode]), path, h("button", { onclick: choose }, "Choose…"), clear);
   };
+  const layoutRow = (mode, game, files) => {
+    const layout = draft[mode].layout;
+    const example = h("div.dim.path");
+    const show = () => {
+      const place = { never: files[0], always: `${game}/${files[0]}`, several: `${game}/${files[0]}` }[layout.folders];
+      const single = { never: "Tapper", always: "Tapper/Tapper", several: "Tapper" }[layout.folders] + files[0].slice(-4);
+      const letter = (name) => (layout.letters ? `${name[0]}/` : "");
+      example.textContent = `Example: ${letter(game)}${place} and ${letter("Tapper")}${single}`;
+    };
+    const select = h("select", { "aria-label": `Folders on the ${EMULATOR[mode]}`, "data-layout": mode, onchange: () => { layout.folders = select.value; show(); } },
+      h("option", { value: "never" }, "Flat, no game folders"),
+      h("option", { value: "always" }, "A folder for every game"),
+      h("option", { value: "several" }, "A folder for games with several files"));
+    select.value = layout.folders;
+    const letters = h("input", { type: "checkbox", checked: layout.letters, "data-letters": mode, onchange: () => { layout.letters = letters.checked; show(); } });
+    show();
+    return [h("div.row", {}, h("b", {}, EMULATOR[mode]), select, h("label.row", {}, letters, "Group by first letter")), example];
+  };
   const save = async () => {
     go.disabled = true;
     try {
@@ -510,8 +536,11 @@ function settingsDialog() {
     h("h3", {}, "Backup folders"),
     h("p.dim", {}, "Before each sync, new and changed files on the drive are copied here, so saved games are kept."),
     backupRow("gotek"), backupRow("pi1541"),
-    h("h3", {}, "Gotek"),
-    h("div.row", {}, h("label.row", {}, testkit, "Add Amiga Test Kit, a free disk that tests joysticks, memory and more")),
+    h("h3", {}, "Folder layout"),
+    layoutRow("gotek", "Lotus", ["Lotus (Disk 1 of 2).adf"]), layoutRow("pi1541", "Robocop", ["Robocop side A.d64"]),
+    h("p.dim", {}, "Games that are already on a drive only move if you tick them in the review."),
+    h("h3", {}, "Amiga Test Kit"),
+    h("div.row", {}, h("label.row", {}, testkit, "Add this free disk to Gotek sticks. It tests joysticks, memory and more")),
     message,
   ], [closeButton("Cancel"), go]);
 }

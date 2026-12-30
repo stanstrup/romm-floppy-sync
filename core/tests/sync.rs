@@ -1,6 +1,6 @@
 //! Whole syncs against a small fake RomM server.
 
-use floppy_core::mode::Mode;
+use floppy_core::mode::{Folders, Layout, Mode};
 use floppy_core::picks::{self, Picks};
 use floppy_core::plan::{self, Index, Plan};
 use floppy_core::romm::{sha1_hex, Note, Rom, RomFile, Romm};
@@ -138,6 +138,7 @@ struct Setup {
     backup: PathBuf,
     server: Server,
     mode: Mode,
+    layout: Layout,
     picks: Picks,
 }
 
@@ -147,21 +148,25 @@ impl Setup {
         let (root, backup) = (dir.path().join("drive"), dir.path().join("backup"));
         std::fs::create_dir_all(mode.games_path(&root)).unwrap();
         std::fs::create_dir(&backup).unwrap();
-        Setup { _dir: dir, root, backup, server: Server::start(roms), mode, picks: Picks::new() }
+        Setup { _dir: dir, root, backup, server: Server::start(roms), mode, layout: mode.default_layout(), picks: Picks::new() }
     }
 
     fn sync(&self, delete: &[&str]) -> anyhow::Result<Outcome> {
+        self.sync_moving(delete, &[])
+    }
+
+    fn sync_moving(&self, delete: &[&str], moves: &[String]) -> anyhow::Result<Outcome> {
         let delete: Vec<String> = delete.iter().map(|s| s.to_string()).collect();
         let req = Request {
-            mode: self.mode, root: &self.root, backup: Some(&self.backup), roms: &self.server.roms(),
-            picks: &self.picks, delete: &delete, testkit: false,
+            mode: self.mode, layout: self.layout, root: &self.root, backup: Some(&self.backup), roms: &self.server.roms(),
+            picks: &self.picks, delete: &delete, moves, testkit: false,
         };
         job(|job| sync::run(&self.server.client(), &req, job))
     }
 
     fn plan(&self) -> Plan {
         let mut index = Index::scan(self.mode, &self.root, Some(&self.backup)).unwrap();
-        plan::make(self.mode, &self.server.roms(), &self.picks, &mut index)
+        plan::make(self.mode, self.layout, &self.server.roms(), &self.picks, &mut index)
     }
 
     fn games(&self) -> PathBuf {
@@ -316,7 +321,7 @@ fn stops_without_a_safe_backup() {
 #[test]
 fn cancelling_stops_the_sync() {
     let s = Setup::new(Mode::Gotek, vec![rom(1, "A", &["A.adf"])]);
-    let req = Request { mode: s.mode, root: &s.root, backup: None, roms: &s.server.roms(), picks: &s.picks, delete: &[], testkit: false };
+    let req = Request { mode: s.mode, layout: s.layout, root: &s.root, backup: None, roms: &s.server.roms(), picks: &s.picks, delete: &[], moves: &[], testkit: false };
     let job = Job { report: &|_| (), cancel: &AtomicBool::new(true) };
     assert!(sync::run(&s.server.client(), &req, &job).unwrap_err().to_string().starts_with("Cancelled"));
     assert!(s.on_drive().is_empty());
@@ -367,4 +372,104 @@ fn restoring_adds_only_missing_files() {
     std::fs::write(to.join("2"), b"mine").unwrap();
     assert_eq!(job(|j| backup::copy_missing(from, to, j)).unwrap(), 1);
     assert_eq!(std::fs::read(to.join("2")).unwrap(), b"mine");
+}
+
+fn layout_roms(ext: &str) -> Vec<Rom> {
+    let n = |s: &str| format!("{s}.{ext}");
+    vec![rom(1, "Tapper", &[&n("Tapper v1")]), rom(2, "Stix", &[&n("Disk1")]), rom(3, "Elvira", &[&n("Disk1"), &n("Disk2")]),
+         rom(4, "1942", &[&n("1942 (Capcom)")]), rom(5, "Robo", &[&n("Robo A"), &n("Robo B")])]
+}
+
+#[test]
+fn layouts() {
+    let plain = |folders| Layout { folders, letters: false };
+    let expected = [
+        (Folders::Never, ["1942 (Capcom)", "Elvira Disk1", "Elvira Disk2", "Robo A", "Robo B", "Stix", "Tapper v1"]),
+        (Folders::Always, ["1942/1942 (Capcom)", "Elvira/Disk1", "Elvira/Disk2", "Robo/Robo A", "Robo/Robo B", "Stix/Disk1", "Tapper/Tapper v1"]),
+        (Folders::Several, ["1942 (Capcom)", "Elvira/Disk1", "Elvira/Disk2", "Robo/Robo A", "Robo/Robo B", "Stix", "Tapper v1"]),
+    ];
+    for (mode, ext) in [(Mode::Gotek, "adf"), (Mode::Pi1541, "d64")] {
+        let roms = layout_roms(ext);
+        let get = |layout| {
+            let mut t: Vec<String> = plan::targets(mode, layout, &roms, &|_, _| true).into_iter().map(|t| t.rel).collect();
+            t.sort();
+            t
+        };
+        for (folders, want) in &expected {
+            assert_eq!(get(plain(*folders)), want.map(|w| format!("{w}.{ext}")));
+            let mut lettered: Vec<String> = want.iter().map(|w| {
+                let l = if w.starts_with('1') { "#" } else { &w[..1] };
+                format!("{l}/{w}.{ext}")
+            }).collect();
+            lettered.sort();
+            assert_eq!(get(Layout { folders: *folders, letters: true }), lettered);
+        }
+    }
+}
+
+#[test]
+fn changing_the_layout_recognises_and_moves_games() {
+    std::thread::scope(|threads| {
+        for from in Layout::all() {
+            threads.spawn(move || change_layout(Mode::Gotek, "adf", from));
+            threads.spawn(move || change_layout(Mode::Pi1541, "d64", from));
+        }
+    });
+}
+
+fn change_layout(mode: Mode, ext: &str, from: Layout) {
+    for to in Layout::all().filter(|to| *to != from) {
+        for with_manifest in [true, false] {
+            let mut s = Setup::new(mode, layout_roms(ext));
+            s.layout = from;
+            s.sync(&[]).unwrap();
+            // A save, which keeps the size of the disk, and an unticked version.
+            let tapper = s.on_drive().into_iter().find(|f| f.contains("Tapper v1")).unwrap();
+            let save = vec![7; s.read(&tapper).len()];
+            s.put(&tapper, &save);
+            s.put("Mine/own.d81", b"mine");
+            if !with_manifest {
+                std::fs::remove_file(s.root.join(files::MANIFEST)).unwrap();
+            }
+            s.layout = to;
+            let before = s.on_drive();
+            let p = s.plan();
+            let case = format!("{mode:?} {from:?} -> {to:?} {with_manifest}");
+            assert_eq!((p.copy.len(), p.kept.len(), p.removable.len()), (0, 7, 0), "{case}");
+            assert_eq!(p.own, ["Mine/own.d81"], "{case}");
+
+            // Nothing moves unless asked for.
+            assert_eq!(s.sync(&[]).unwrap().moved, 0);
+            assert_eq!(s.on_drive(), before);
+            let all: Vec<String> = p.moves.iter().map(|m| m.from.clone()).collect();
+            let out = s.sync_moving(&[], &all).unwrap();
+            assert_eq!((out.moved, out.copied), (all.len(), 0), "{case}");
+            let mut want: Vec<String> = plan::targets(mode, to, &s.server.roms(), &|_, _| true).into_iter().map(|t| t.rel).collect();
+            want.push("Mine/own.d81".into());
+            want.sort();
+            assert_eq!(s.on_drive(), want, "{case}");
+            let p = s.plan();
+            assert!(p.moves.is_empty() && p.copy.is_empty(), "{case}");
+            // The save came along, and the backup still mirrors the drive.
+            let tapper = want.iter().find(|f| f.contains("Tapper v1")).unwrap();
+            assert_eq!(s.read(tapper), save);
+            let again = s.sync(&[]).unwrap().backup.unwrap();
+            assert_eq!((again.new, again.changed.len()), (0, 0), "{case}");
+            let current = files::walk(&mode.games_path(&s.backup.join("current")), &|r| r == "FF.CFG").unwrap();
+            assert_eq!(current, want, "{case}");
+        }
+    }
+}
+
+#[test]
+fn moving_never_overwrites() {
+    let mut s = Setup::new(Mode::Gotek, vec![rom(1, "A", &["Lotus.adf"])]);
+    s.sync(&[]).unwrap();
+    s.layout.folders = Folders::Never;
+    let p = s.plan();
+    assert_eq!((p.moves[0].from.as_str(), p.moves[0].to.as_str()), ("A/Lotus.adf", "Lotus.adf"));
+    std::fs::create_dir(s.root.join("Lotus.adf")).unwrap(); // in the way
+    let out = s.sync_moving(&[], &["A/Lotus.adf".into()]).unwrap();
+    assert_eq!(out.moved, 0);
+    assert_eq!(s.on_drive(), ["A/Lotus.adf"]);
 }

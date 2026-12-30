@@ -9,7 +9,7 @@ fn main() -> anyhow::Result<()> {
     let roms: Vec<Rom> = serde_json::from_slice(&std::fs::read(&args[2])?)?;
     let out: BTreeMap<i64, &str> = roms.iter().flat_map(|r| picks::left_out(mode, r)).collect();
     let targets: BTreeMap<i64, String> =
-        plan::targets(mode, &roms, &|_, _| true).into_iter().map(|t| (t.file.id, t.rel)).collect();
+        plan::targets(mode, mode.default_layout(), &roms, &|_, _| true).into_iter().map(|t| (t.file.id, t.rel)).collect();
     println!("{}", serde_json::json!({"left_out": out, "targets": targets}));
     Ok(())
 }

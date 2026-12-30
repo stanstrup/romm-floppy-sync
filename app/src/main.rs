@@ -5,7 +5,7 @@ mod settings;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use floppy_core::drive::{self, Drive, Volume};
-use floppy_core::mode::Mode;
+use floppy_core::mode::{Layout, Mode};
 use floppy_core::picks::{self, GameView, Picks};
 use floppy_core::plan::{self, Index, Plan};
 use floppy_core::romm::{normalize_url, Collection, Rom, Romm};
@@ -55,6 +55,10 @@ impl State {
 
     fn backup(&self, mode: Mode) -> Option<PathBuf> {
         self.settings.lock().unwrap().mode(mode).backup.clone().filter(|p| !p.as_os_str().is_empty())
+    }
+
+    fn layout(&self, mode: Mode) -> Layout {
+        self.settings.lock().unwrap().mode(mode).layout.unwrap_or(mode.default_layout())
     }
 
     /// One long job at a time.
@@ -289,7 +293,7 @@ async fn preview(app: AppHandle, mode: Mode, root: PathBuf, rescan: bool) -> Res
         }
         let index = &mut cached.as_mut().unwrap().2;
         Ok(Preview {
-            plan: plan::make(mode, &loaded.roms, &loaded.picks, index),
+            plan: plan::make(mode, s.layout(mode), &loaded.roms, &loaded.picks, index),
             check: sync::check_root(mode, &root, &loaded.roms, &loaded.picks),
             backup: s.backup(mode),
         })
@@ -305,7 +309,7 @@ fn with_job<T>(app: &AppHandle, s: &State, f: impl FnOnce(&Job) -> Result<T>) ->
 }
 
 #[tauri::command]
-async fn run_sync(app: AppHandle, mode: Mode, root: PathBuf, delete: Vec<String>) -> Result<Outcome, String> {
+async fn run_sync(app: AppHandle, mode: Mode, root: PathBuf, delete: Vec<String>, moves: Vec<String>) -> Result<Outcome, String> {
     work(app, move |app, s| {
         let (loaded, romm, dest) = (s.loaded(mode)?, s.romm()?, s.backup(mode));
         let testkit = s.settings.lock().unwrap().testkit;
@@ -315,8 +319,8 @@ async fn run_sync(app: AppHandle, mode: Mode, root: PathBuf, delete: Vec<String>
                 bail!("{p}");
             }
             let request = Request {
-                mode, root: &root, backup: dest.as_deref(), roms: &loaded.roms, picks: &loaded.picks,
-                delete: &delete, testkit,
+                mode, layout: s.layout(mode), root: &root, backup: dest.as_deref(), roms: &loaded.roms, picks: &loaded.picks,
+                delete: &delete, moves: &moves, testkit,
             };
             sync::run(&romm, &request, job)
         })
