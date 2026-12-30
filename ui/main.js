@@ -612,7 +612,7 @@ function settingsDialog() {
     }
   };
   const go = h("button.primary", { onclick: save }, "Save");
-  const d = dialog("Settings", [
+  dialog("Settings", [
     h("div.row", {}, h("label.field", {}, "Theme", theme)),
     h("label.stack", {}, "RomM server", server),
     h("label.stack", {}, "Client API token", token),
@@ -633,7 +633,6 @@ function settingsDialog() {
     h("div.row", {}, h("label.row", {}, option("updates"), `Look for a new version on GitHub at start. This is ${first.version}`)),
     message,
   ], [closeButton("Cancel"), go]);
-  d.addEventListener("close", () => showTheme(state.settings.theme), { once: true }); // undo an unsaved theme
 }
 
 // ---------------------------------------------------------------- start
@@ -673,6 +672,8 @@ document.querySelectorAll(".modes button").forEach((b) => (b.onclick = () => swi
 const first = await invoke("start");
 Object.assign(state, { settings: first.settings, hasToken: first.has_token, mode: first.settings.last_mode });
 showTheme(state.settings.theme);
+// Undo an unsaved theme. The event can come late, when another dialog is already open: leave that one alone.
+$("dialog").addEventListener("close", () => $("dialog").open || showTheme(state.settings.theme));
 render();
 if (state.settings.updates) invoke("check_update").then((v) => { state.update = v; render(); }).catch(() => {}); // offline, perhaps
 await reload();

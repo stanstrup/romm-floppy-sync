@@ -243,6 +243,8 @@ try {
   const pickTheme = async (value, then) => {
     await click("Settings"); await until(`document.querySelector("dialog[open] [data-setting=theme]")`);
     await js(`const s = document.querySelector("[data-setting=theme]"); s.value = "${value}"; s.dispatchEvent(new Event("change"))`);
+    // The close event of an earlier dialog can come late, when this one is already open.
+    await js(`document.getElementById("dialog").dispatchEvent(new Event("close"))`);
     const shown = await background();
     await click(then, `document.querySelector("dialog")`);
     await until(`!document.querySelector("dialog[open]")`);
@@ -253,11 +255,7 @@ try {
   assert.equal(await background(), light);
   assert.equal(await pickTheme("dark", "Cancel"), dark);
   await until(`getComputedStyle(document.body).backgroundColor === "${light}"`, "Cancel brings the old theme back");
-  // The close event of an earlier dialog can come late, when the next one is already open.
-  await click("Settings"); await until(`document.querySelector("dialog[open] [data-setting=theme]")`);
-  await js(`const s = document.querySelector("[data-setting=theme]"); s.value = "dark"; s.dispatchEvent(new Event("change")); document.getElementById("dialog").dispatchEvent(new Event("close"))`);
-  await click("Save", `document.querySelector("dialog")`);
-  await until(`!document.querySelector("dialog[open]")`);
+  await pickTheme("dark", "Save");
   assert.deepEqual([await background(), savedTheme()], [dark, "dark"]);
   await pickTheme("system", "Save");
   assert.deepEqual([await background(), savedTheme()], [light, "system"]);
