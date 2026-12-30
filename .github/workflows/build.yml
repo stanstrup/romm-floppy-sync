@@ -31,6 +31,29 @@ jobs:
           bin=$(cargo test --locked -p floppy-core --test format --no-run 2>&1 | sed -n 's/.*(\(.*format-.*\)).*/\1/p')
           if [ "$RUNNER_OS" = Linux ]; then sudo "$bin" --ignored --nocapture; else "${bin//\\//}" --ignored --nocapture; fi
 
+  interface:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      UI_TEST_PORT: 9333
+      # WebView2 may ignore its environment variables for administrators, as on these machines, so
+      # the debugging port is built in here. The released app does not have it.
+      TAURI_CONFIG: '{"app":{"windows":[{"title":"RomM Floppy Sync","width":1080,"height":780,"additionalBrowserArgs":"--remote-debugging-port=9333"}]}}'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p romm-floppy-sync
+      - run: node tests/ui/run.mjs
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: interface-failure
+          path: target/failed.png
+          if-no-files-found: ignore
+
   bundle:
     strategy:
       fail-fast: false
@@ -54,11 +77,6 @@ jobs:
         run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: npm ci
-      - if: runner.os == 'Windows'
-        name: Interface test
-        run: |
-          cargo build --locked -p romm-floppy-sync
-          node tests/ui/run.mjs
       - run: npx tauri build ${{ matrix.args }}
       - uses: actions/upload-artifact@v7
         with:
@@ -73,7 +91,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, bundle]
+    needs: [test, interface, bundle]
     runs-on: ubuntu-latest
     permissions:
       contents: write

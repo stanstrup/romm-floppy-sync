@@ -46,7 +46,8 @@ fs.writeFileSync(path.join(dirs.config, "settings.json"), JSON.stringify({
   pi1541: { collection: 2, backup: `${nas}:\\C64 backup`, folder: `${card}:\\` },
 }));
 
-const port = 9300 + Math.floor(Math.random() * 500);
+// UI_TEST_PORT: the app was built with this debugging port, see .github/workflows/build.yml.
+const port = Number(process.env.UI_TEST_PORT) || 9300 + Math.floor(Math.random() * 500);
 const app = spawn(path.join(repo, "target/debug/romm-floppy-sync.exe"), [], {
   env: { ...process.env, ROMM_FLOPPY_SYNC_DIR: dirs.config, ROMM_TOKEN: "demo", WEBVIEW2_USER_DATA_FOLDER: dirs.web,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` }, stdio: "inherit",
