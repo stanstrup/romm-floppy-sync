@@ -41,6 +41,8 @@ const diskSize = (bytes) => `${(bytes / 1e9).toFixed(bytes < 1e10 ? 1 : 0)} GB`;
 const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 const modeSettings = () => state.settings[state.mode];
 
+const showTheme = (theme) => (document.documentElement.dataset.theme = theme);
+
 // ---------------------------------------------------------------- dialogs
 
 function dialog(title, body, buttons, { locked = false } = {}) {
@@ -485,6 +487,9 @@ function settingsDialog() {
   const say = (text, bad) => message.replaceChildren(h(bad ? "div.note.bad" : "div.note", {}, text));
   const draft = structuredClone(state.settings);
   const testkit = h("input", { type: "checkbox", checked: draft.testkit });
+  const theme = h("select", { "data-setting": "theme", onchange: () => showTheme((draft.theme = theme.value)) },
+    h("option", { value: "system" }, "Same as the system"), h("option", { value: "light" }, "Light"), h("option", { value: "dark" }, "Dark"));
+  theme.value = draft.theme;
   const backupRow = (mode) => {
     const path = h("span.path", {});
     const clear = h("button", { onclick: () => show(null) }, "Clear");
@@ -547,7 +552,8 @@ function settingsDialog() {
     }
   };
   const go = h("button.primary", { onclick: save }, "Save");
-  dialog("Settings", [
+  const d = dialog("Settings", [
+    h("div.row", {}, h("label.field", {}, "Theme", theme)),
     h("label.stack", {}, "RomM server", server),
     h("label.stack", {}, "Client API token", token),
     h("p.dim", {}, "Make one in RomM with the scopes ", h("b", {}, "roms.read"), ", ", h("b", {}, "collections.read"), " and ",
@@ -563,6 +569,7 @@ function settingsDialog() {
     h("div.row", {}, h("label.row", {}, testkit, "Add this free disk to Gotek sticks. It tests joysticks, memory and more")),
     message,
   ], [closeButton("Cancel"), go]);
+  d.addEventListener("close", () => showTheme(state.settings.theme), { once: true }); // undo an unsaved theme
 }
 
 // ---------------------------------------------------------------- start
@@ -601,5 +608,6 @@ document.querySelectorAll(".modes button").forEach((b) => (b.onclick = () => swi
 
 const first = await invoke("start");
 Object.assign(state, { settings: first.settings, hasToken: first.has_token, mode: first.settings.last_mode });
+showTheme(state.settings.theme);
 render();
 await reload();

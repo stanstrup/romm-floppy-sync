@@ -111,6 +111,7 @@ async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String>
         let mut current = s.settings.lock().unwrap();
         settings.server = current.server.clone(); // only changed by connect
         settings.save(app)?;
+        settings.apply_theme(app);
         *current = settings;
         Ok(())
     })
@@ -374,7 +375,9 @@ fn main() {
         .manage(State::default())
         .setup(|app| {
             let state = app.state::<State>();
-            *state.settings.lock().unwrap() = Settings::load(app.handle());
+            let settings = Settings::load(app.handle());
+            settings.apply_theme(app.handle());
+            *state.settings.lock().unwrap() = settings;
             *state.token.lock().unwrap() = settings::load_token();
             Ok(())
         })

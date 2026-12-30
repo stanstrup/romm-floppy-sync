@@ -13,6 +13,8 @@
   font: 14px/1.45 system-ui, sans-serif;
 }
 :root[data-mode="pi1541"] { --accent: light-dark(#4b45b2, #9a94f5); }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 * { box-sizing: border-box; }
 body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--text); }
 button, select, input { font: inherit; color: inherit; }

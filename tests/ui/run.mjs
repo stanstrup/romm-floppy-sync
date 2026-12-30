@@ -207,6 +207,27 @@ try {
     ["Beetle Relay +3 [HLX].d64", "Cobalt Canyon", "Marble Post", "My own disk.d64", "Turnip Wars_v1.2_+6D.d64", "disco.d64"].sort());
   await click("Close", `document.querySelector("dialog")`);
 
+  console.log("theme");
+  const background = () => js(`return getComputedStyle(document.body).backgroundColor`);
+  const pickTheme = async (value, then) => {
+    await click("Settings"); await until(`document.querySelector("dialog[open] [data-setting=theme]")`);
+    await js(`const s = document.querySelector("[data-setting=theme]"); s.value = "${value}"; s.dispatchEvent(new Event("change"))`);
+    const shown = await background();
+    await click(then, `document.querySelector("dialog")`);
+    await until(`!document.querySelector("dialog[open]")`);
+    return shown;
+  };
+  const savedTheme = () => JSON.parse(fs.readFileSync(path.join(dirs.config, "settings.json"), "utf8")).theme;
+  const [light, dark] = ["rgb(246, 245, 243)", "rgb(27, 27, 31)"];
+  assert.equal(await background(), light);
+  assert.equal(await pickTheme("dark", "Cancel"), dark);
+  await until(`getComputedStyle(document.body).backgroundColor === "${light}"`, "Cancel brings the old theme back");
+  await pickTheme("dark", "Save");
+  assert.deepEqual([await background(), savedTheme()], [dark, "dark"]);
+  await pickTheme("system", "Save");
+  assert.deepEqual([await background(), savedTheme()], [light, "system"]);
+  await ready();
+
   console.log("tools and settings");
   await click("Drive tools"); await until(`document.querySelector("dialog[open]")`);
   assert.match(await text("dialog"), /Format a drive/);

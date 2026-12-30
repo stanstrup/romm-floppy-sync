@@ -14,6 +14,7 @@ backs up your saved games on the way. For Windows, Linux and macOS.
   start unticked, with the reason shown.
 - **Saves are safe.** Disks on the drive are never overwritten, and changed ones are backed up
   before every sync.
+- **Light and dark.** Follows your system, or choose one in **Settings**.
 - **File names explained.** Click the **i** to see what `[cr QTX]`, `[a2]` or `+6D` means.
 - **Your folder layout.** Flat, a folder per game, or by first letter.
 - **Your own files stay.** Games that did not come from RomM are listed and left alone.

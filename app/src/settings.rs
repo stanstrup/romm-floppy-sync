@@ -6,6 +6,15 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModeSettings {
@@ -22,6 +31,7 @@ pub struct ModeSettings {
 pub struct Settings {
     pub server: String,
     pub last_mode: Mode,
+    pub theme: Theme,
     pub gotek: ModeSettings,
     pub pi1541: ModeSettings,
     /// Add Amiga Test Kit to Gotek sticks.
@@ -33,6 +43,7 @@ impl Default for Settings {
         Settings {
             server: String::new(),
             last_mode: Mode::Gotek,
+            theme: Theme::System,
             gotek: Default::default(),
             pi1541: Default::default(),
             testkit: true,
@@ -64,6 +75,15 @@ impl Settings {
         s.gotek.layout.get_or_insert(Mode::Gotek.default_layout());
         s.pi1541.layout.get_or_insert(Mode::Pi1541.default_layout());
         s
+    }
+
+    /// Colour the title bar. The page itself does this in main.js.
+    pub fn apply_theme(&self, app: &AppHandle) {
+        app.set_theme(match self.theme {
+            Theme::System => None,
+            Theme::Light => Some(tauri::Theme::Light),
+            Theme::Dark => Some(tauri::Theme::Dark),
+        });
     }
 
     pub fn save(&self, app: &AppHandle) -> Result<()> {
