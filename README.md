@@ -5,15 +5,17 @@ cartridge, and backs up your saved games on the way. For Windows, Linux and macO
 
 - **Amiga:** a Gotek with [FlashFloppy](https://github.com/keirf/flashfloppy), on a USB stick
 - **C64:** a [Pi1541](https://github.com/pi1541/Pi1541), on an SD card
-- **Mega Drive:** a [Mega EverDrive](https://krikzz.com), on an SD card
+- **Mega Drive / Genesis:** a [Mega EverDrive](https://krikzz.com), on an SD card
 
 ![The Amiga mode, with the versions of one game opened](docs/gotek.png)
+
+![The Mega Drive / Genesis mode, with the whole library](docs/everdrive.png)
 
 - **Pick the versions you want.** Tick them per game. Your picks are saved in RomM, so they are the
   same on every computer.
 - **Sensible defaults.** For the Amiga, bad dumps, infected disks, duplicates and other languages
   start unticked, with the reason shown.
-- **A collection or everything.** The EverDrive can get your whole Mega Drive and 32X library.
+- **A collection or everything.** The EverDrive can get your whole Mega Drive / Genesis and 32X library.
 - **Saves are safe.** Games on the drive are never overwritten, and changed ones are backed up
   before every sync.
 - **Light and dark.** Follows your system, or choose one in **Settings**.
@@ -31,7 +33,7 @@ cartridge, and backs up your saved games on the way. For Windows, Linux and macO
 | ![The C64 mode](docs/pi1541.png) | ![The review before a sync](docs/review.png) |
 | ![Dark theme](docs/gotek-dark.png) | ![Settings](docs/settings.png) |
 | ![Moving games to another folder layout](docs/layout.png) | ![The abbreviations in a file name explained](docs/explain.png) |
-| ![Restoring an older save of a game](docs/restore.png) | ![The Mega Drive mode](docs/everdrive.png) |
+| ![Restoring an older save of a game](docs/restore.png) | |
 
 The games in the screenshots are invented.
 </details>
@@ -120,7 +122,7 @@ drive, use **Drive tools > Copy files** and choose the folder `current`.
 
 ## The modes
 
-| | Gotek | Pi1541 | EverDrive |
+| | Gotek (Amiga) | Pi1541 (C64) | EverDrive (Mega Drive / Genesis) |
 |---|---|---|---|
 | Games go in | The root of the drive | `1541/games` | The root, or the folder that has your letter folders |
 | Default layout | A folder for every game | A folder for games with several files | A folder for every game, by first letter |
