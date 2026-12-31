@@ -124,6 +124,7 @@ function plus(stem) {
 
 const PLACES = { U: "the United States", J: "Japan", E: "Europe", W: "the whole world", F: "France", G: "Germany", K: "Korea", Ch: "China", S: "Spain", I: "Italy", A: "Australia" };
 const GOOD_ROUND = {
+  F: "Released in France, or a version for the whole world",
   B: "Released in Brazil, or another country outside the United States",
   "32X": "Needs the 32X, an add-on for the Mega Drive", Unl: "Unlicensed: made without Sega's permission", PD: "Public domain, free to copy",
   "J-Cart": "The cartridge had two extra controller ports",

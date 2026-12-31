@@ -3,6 +3,7 @@
 pub mod backup;
 pub mod drive;
 pub mod files;
+pub mod log;
 pub mod mode;
 pub mod names;
 pub mod picks;

@@ -75,8 +75,10 @@ function png(hex) {
   return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", head), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
 }
 
+const sleep = (ms) => ms && new Promise((r) => setTimeout(r, ms));
+
 export function startMock() {
-  const mock = { notes: [], failNotes: false, oldToken: true, content, all };
+  const mock = { notes: [], failNotes: false, oldToken: true, content, all, wait: {} }; // wait: milliseconds, by collection id, "library" or "notes"
   const server = http.createServer(async (req, res) => {
     let body = "";
     for await (const part of req) body += part;
@@ -93,12 +95,15 @@ export function startMock() {
       const ids = url.searchParams.getAll("platform_ids");
       if (url.searchParams.get("platforms_logic") === "none")
         return send(200, { items: ids.length ? [] : [{ ...roms.library[0], platform_id: PLATFORM.id, platform_slug: PLATFORM.slug }], total: 0 });
-      const items = roms[ids.includes("4") ? "library" : url.searchParams.get("collection_id")];
+      const which = ids.includes("4") ? "library" : url.searchParams.get("collection_id");
+      await sleep(mock.wait[which]);
+      const items = roms[which];
       return send(200, { items: items.slice(+url.searchParams.get("offset")), total: items.length });
     }
     if (sub === "content") return send(200, content(all.flatMap((r) => r.files).find((f) => f.id === +url.searchParams.get("file_ids"))));
     if (sub === "notes") {
       if (req.method === "GET") return send(200, mock.notes.filter((n) => n.rom === +rom));
+      await sleep(mock.wait.notes);
       if (mock.failNotes) return send(403, {});
       if (req.method === "POST") mock.notes.push({ rom: +rom, id: Date.now(), ...JSON.parse(body) });
       if (req.method === "PUT") Object.assign(mock.notes.find((n) => n.id === +noteId), JSON.parse(body));

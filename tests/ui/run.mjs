@@ -1,4 +1,5 @@
 // Drives the real app on Windows against a fake RomM server, and makes the README screenshots.
+// They go to target, or to docs with UI_TEST_SHOTS=docs.
 //   cargo build -p romm-floppy-sync && node tests/ui/run.mjs
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -92,7 +93,7 @@ async function shot(name) {
   await js("document.activeElement?.blur()");
   await sleep(500);
   const { data } = await cdp("Page.captureScreenshot", { format: "png" });
-  fs.writeFileSync(path.join(repo, process.env.UI_TEST_SHOTS ?? "docs", `${name}.png`), Buffer.from(data, "base64"));
+  fs.writeFileSync(path.join(repo, process.env.UI_TEST_SHOTS ?? "target", `${name}.png`), Buffer.from(data, "base64"));
 }
 const theme = (value) => cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
 
@@ -238,7 +239,7 @@ try {
   await openGame("Cobalt Canyon");
   await shot("pi1541");
   await click("Review and sync");
-  await until(`document.querySelector("dialog[open]")`);
+  await until(`document.querySelector("dialog[open] h2")?.textContent.startsWith("Sync to")`);
   assert.match(await text("dialog"), /Your own files \(1\)/);
   await click("Back up and sync");
   await until(`document.querySelector("dialog h2").textContent === "Done"`);
@@ -268,6 +269,99 @@ try {
   assert.ok(fs.existsSync(path.join(dirs.everdrive, "T/Turbo Tapir (32X)/Turbo Tapir (32X) (JU) [!].32x")));
   await click("Close", `document.querySelector("dialog")`);
   await ready();
+  assert.match(fs.readFileSync(path.join(dirs.config, "last-job.log"), "utf8"), /Sync EverDrive[^]*Copied C\/Comet Pilot[^]*Done/);
+
+  console.log("a slow old load does not replace a newer one");
+  const games = (n) => until(`document.querySelectorAll(".game").length === ${n}`, `${n} games`);
+  const review = async () => { await click("Review and sync"); await until(`document.querySelector("dialog[open] h2")?.textContent.startsWith("Sync to")`); };
+  const cancel = async () => { await click("Cancel", `document.querySelector("dialog")`); await until(`!document.querySelector("dialog[open]")`); };
+  await choose("collection", "2"); await games(6);
+  mock.wait.library = 1500;
+  await choose("collection", "");
+  await sleep(200);
+  await choose("collection", "1"); await games(8);
+  await sleep(2000); // the library has arrived by now
+  mock.wait = {};
+  await ready();
+  assert.equal(await js(`return document.getElementById("collection").value`), "1");
+  await review();
+  assert.match(await text("dialog"), /Nothing to copy/, "no Mega Drive games of the library: these are Amiga games");
+  await cancel();
+  await choose("collection", ""); await games(5); await ready();
+
+  console.log("a tick is not lost while another one is being saved");
+  await openGame("Comet Pilot");
+  mock.wait.notes = 400;
+  await boxes(0); await sleep(150); await boxes(1);
+  await until(`!document.body.innerText.includes("Saving…")`);
+  assert.deepEqual(await ticks(), [false, false, true]);
+  await boxes(0); // the review waits for this one
+  await review();
+  assert.match(await text("dialog"), /No longer needed \(1\)/);
+  await cancel();
+  mock.wait = {};
+  await click("Back to default");
+  await until(`[...document.querySelectorAll(".version input")].every((i) => i.checked)`);
+  await sleep(300);
+  // The same just after a save, while a slow drive is being compared.
+  const slowPreview = (ms) => fs.writeFileSync(path.join(dirs.config, "slow-preview"), String(ms));
+  slowPreview(1000);
+  await boxes(0); await sleep(500); await boxes(1); await sleep(500);
+  await until(`!document.body.innerText.includes("Saving…")`);
+  assert.deepEqual(await ticks(), [false, false, true]);
+  slowPreview(0);
+  await click("Back to default");
+  await until(`!document.body.innerText.includes("My picks")`);
+
+  console.log("a slow old comparison is not used for another device");
+  slowPreview(1500);
+  await js(`document.getElementById("refresh").click()`);
+  await sleep(300);
+  slowPreview(0);
+  await click("C64"); await games(6);
+  await choose("drive", `${card}:\\`); await ready();
+  const c64 = await text("#summary");
+  await sleep(1700);
+  assert.equal(await text("#summary"), c64);
+  await click("Mega Drive"); await games(5);
+  await choose("drive", `${cart}:\\`); await ready();
+
+  console.log("drives that come and go");
+  const drive = (dir, name, label, serial) => ({ id: "7", name, size: 8e9, sector: 512, table: "MBR", volumes: [{ root: dir, label, fs: "FAT32", serial }] });
+  const plug = async (...drives) => {
+    fs.writeFileSync(path.join(dirs.config, "drives.json"), JSON.stringify(drives));
+    await js(`document.getElementById("refresh").click()`);
+    await until(`!document.getElementById("refresh").disabled`);
+  };
+  const selected = () => js(`return document.getElementById("drive").value`);
+  const [real, amiga] = [path.join(tmp, "real card"), path.join(tmp, "amiga stick")];
+  fs.mkdirSync(real); fs.mkdirSync(amiga); fs.writeFileSync(path.join(amiga, "mine.adf"), "mine");
+  await choose("drive", "");
+  await plug(drive(real, "Reader", "EVERDRIVE", "1"), drive(amiga, "Stick", "GOTEK", "2"));
+  assert.equal(await selected(), "", "with two, the user chooses");
+  await choose("drive", real); await ready();
+  await plug(drive(amiga, "Stick", "GOTEK", "2"));
+  assert.equal(await selected(), "", "the other one does not take its place");
+  await click("C64"); await games(6); await click("Mega Drive"); await games(5);
+  assert.equal(await selected(), "", "also not after changing the mode");
+  await plug(drive(real, "Reader", "EVERDRIVE", "1"));
+  assert.equal(await selected(), real, "but it comes back by itself");
+  await ready();
+  await plug(drive(real, "Reader", "EVERDRIVE", "3"));
+  assert.equal(await selected(), "", "another card in the same place");
+  await choose("drive", real); await ready();
+  await review();
+  assert.match(await text("dialog h2"), /EVERDRIVE \(Reader\)$/);
+  // Swapped while the review is open: the program itself checks too.
+  fs.writeFileSync(path.join(dirs.config, "drives.json"), JSON.stringify([drive(real, "Reader", "GOTEK", "2")]));
+  await click("Back up and sync");
+  await until(`document.querySelector("dialog h2").textContent === "Stopped"`);
+  assert.match(await text("dialog"), /The drive has changed/);
+  assert.deepEqual(fs.readdirSync(real), []);
+  await click("Close", `document.querySelector("dialog")`);
+  await until(`document.getElementById("drive").value === ""`);
+  await plug();
+  await choose("drive", `${cart}:\\`); await ready();
 
   console.log("theme");
   const background = () => js(`return getComputedStyle(document.body).backgroundColor`);
@@ -299,6 +393,13 @@ try {
   await click("Settings"); await until(`document.querySelector("dialog[open]")`);
   await js(`document.querySelector("dialog input[type=text]").value = "https://romm.example.org"`);
   await shot("settings");
+  // Two devices with one backup folder would mix their files.
+  fs.writeFileSync(path.join(dirs.config, "pick-folder"), `${nas}:\\Amiga backup`);
+  await js(`[...document.querySelectorAll("dialog button")].filter((b) => b.textContent === "Choose…")[1].click()`);
+  await sleep(200);
+  await click("Save", `document.querySelector("dialog")`);
+  await until(`document.querySelector("dialog .bad")?.textContent.includes("same backup folder")`);
+  await js(`[...document.querySelectorAll("dialog button")].filter((b) => b.textContent === "Clear")[1].click()`);
   await click("Save", `document.querySelector("dialog")`);
   await until(`document.querySelector("dialog .bad")?.textContent.includes("Paste a token for this server")`, "the token is not sent to another server");
   await click("Cancel", `document.querySelector("dialog")`);

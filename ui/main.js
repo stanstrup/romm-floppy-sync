@@ -1,12 +1,11 @@
 import { explain } from "./tags.js";
-import { selectDrive } from "./drives.js";
+import { selectDrive, volumesOf } from "./drives.js";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const EMULATOR = { gotek: "Gotek", pi1541: "Pi1541", everdrive: "EverDrive" };
-/** Devices that can get every game of a platform, not only a collection. */
-const LIBRARY = { everdrive: "Whole library" };
+/** The devices, by id: what the program tells about them when it starts. */
+let MODES = {};
 const FOLDER = "folder:"; // drive list entry for a folder instead of a drive
 const $ = (id) => document.getElementById(id);
 
@@ -16,14 +15,19 @@ const state = {
   mode: "gotek",
   collections: [],
   games: null, // null while loading
+  load: 0, // which load the games are from
   drives: [],
   root: "", // where the selected drive can be opened
-  used: false, // a drive was selected in this mode
+  key: "", // what that drive looks like, or "" for a folder
+  used: {}, // the key of the last drive, by mode
+  ejected: "", // the key of a drive that was ejected and may still be listed
   preview: null,
   open: new Set(),
   explained: new Set(), // ids of the files whose name is explained
   saving: new Map(), // game id -> promise
-  error: "",
+  errors: {}, // by what failed: collections, games, drives or preview
+  notice: null, // something about the settings, from the start of the program
+  jobs: 0, // long commands that are running
   update: null, // a newer version of this program
   request: 0, // counts loads, so that a slow answer to an old one is ignored
 };
@@ -50,15 +54,30 @@ const showTheme = (theme) => (document.documentElement.dataset.theme = theme);
 
 // ---------------------------------------------------------------- dialogs
 
-function dialog(title, body, buttons, { locked = false } = {}) {
+let locked = false, shown = 0;
+
+/** Show a dialog, in place of the one that is open. Returns a number for isShown. */
+function dialog(title, body, buttons, options = {}) {
   const d = $("dialog");
-  d.oncancel = (e) => locked && e.preventDefault();
+  locked = options.locked ?? false;
+  d.setAttribute("aria-label", title);
   d.replaceChildren(h("h2", {}, title), h("div.body", {}, body), h("div.buttons", {}, buttons));
   if (!d.open) d.showModal();
-  return d;
+  return ++shown;
 }
-const closeDialog = () => $("dialog").close();
+/** False if the user closed it, or if another took its place, while something was loading. */
+const isShown = (id) => $("dialog").open && id === shown;
+const closeDialog = () => { locked = false; $("dialog").close(); };
 const closeButton = (text = "Close") => h("button", { type: "button", onclick: closeDialog }, text);
+const stayOpen = (e) => locked && e.preventDefault();
+$("dialog").addEventListener("cancel", stayOpen);
+$("dialog").addEventListener("keydown", (e) => e.key === "Escape" && stayOpen(e));
+// The event can come late, when another dialog is already open: leave that one alone.
+$("dialog").addEventListener("close", () => {
+  if ($("dialog").open) return;
+  if (locked) return $("dialog").showModal(); // a browser closes it at the second Esc, whatever the page says
+  showTheme(state.settings.theme); // undo an unsaved theme
+});
 
 function showError(title, error) {
   dialog(title, [h("p", {}, String(error))], [closeButton()]);
@@ -71,29 +90,36 @@ async function loadCollections() {
   try {
     const r = await invoke("connect", { server: state.settings.server, token: null });
     state.collections = r.collections;
+    delete state.errors.collections;
   } catch (e) {
-    state.error = String(e);
+    state.errors.collections = String(e);
   }
 }
 
+/** Load the games of the chosen collection. Load the preview after this. */
 async function loadGames() {
   const request = ++state.request;
-  const collection = modeSettings().collection;
-  Object.assign(state, { games: null, preview: null });
+  const { mode } = state, { collection } = modeSettings();
+  dropPreview();
+  state.games = null;
+  delete state.errors.games;
   state.open.clear();
   render();
-  if (!(collection || LIBRARY[state.mode]) || !state.settings.server || !state.hasToken) return;
+  if (!(collection || MODES[mode].library) || !state.settings.server || !state.hasToken) return;
   try {
-    const games = await invoke("load_games", { mode: state.mode, collection });
+    const { load, games } = await invoke("load_games", { mode, collection });
     if (request !== state.request) return;
-    Object.assign(state, { games, error: "" });
+    Object.assign(state, { load, games });
   } catch (e) {
     if (request !== state.request) return;
-    state.error = String(e);
+    state.errors.games = String(e);
   }
   render();
-  await loadPreview(true);
 }
+
+/** Drives named by the format command, or used here before, of other devices. */
+const isForeign = (v) => Object.values(MODES).some((m) => m.id !== state.mode
+  && (v.view.volume.label.toUpperCase() === m.label || v.key === state.used[m.id]));
 
 async function loadDrives() {
   const mode = state.mode;
@@ -102,39 +128,60 @@ async function loadDrives() {
     const drives = await invoke("list_drives", { mode });
     if (mode !== state.mode) return;
     state.drives = drives;
-    state.used ||= state.root !== "";
-    state.root = selectDrive(drives, state.root, modeSettings().folder, state.used);
+    delete state.errors.drives;
+    if (!volumesOf(drives).some((v) => v.key === state.ejected)) state.ejected = "";
+    const { root, key, ejected } = state;
+    const now = selectDrive(drives, { root, key, folder: modeSettings().folder, used: state.used[mode], ejected, foreign: isForeign });
+    if (now.root !== root || now.key !== key) dropPreview();
+    choose(now);
   } catch (e) {
-    state.error = String(e);
+    state.errors.drives = String(e);
   } finally {
     $("refresh").disabled = false;
   }
   render();
 }
 
+function choose({ root, key }) {
+  Object.assign(state, { root, key });
+  if (key) state.used[state.mode] = key;
+}
+
 let previews = 0;
+/** Forget what a sync would do, also if that is being worked out now. */
+function dropPreview() {
+  previews++;
+  state.preview = null;
+}
+
+/** Work out what a sync would do. Returns false if something newer took its place. */
 async function loadPreview(rescan) {
   const n = ++previews;
+  delete state.errors.preview;
   if (!state.root || !state.games) {
     state.preview = null;
-    return render();
+    render();
+    return true;
   }
+  if (state.jobs) return true; // comes after the job
   try {
-    const preview = await invoke("preview", { mode: state.mode, root: state.root, rescan });
-    if (n !== previews) return;
+    const preview = await invoke("preview", { mode: state.mode, load: state.load, root: state.root, rescan });
+    if (n !== previews) return false;
     state.preview = preview;
   } catch (e) {
-    if (n !== previews) return;
+    if (n !== previews) return false;
     state.preview = null;
-    state.error = String(e);
+    if (!state.jobs) state.errors.preview = String(e);
   }
   render();
+  return true;
 }
 
 async function switchMode(mode) {
   if (mode === state.mode) return;
   await flushPicks();
-  Object.assign(state, { mode, root: "", used: false, preview: null, error: "", drives: [] });
+  dropPreview();
+  Object.assign(state, { mode, root: "", key: "", errors: {}, drives: [] });
   state.settings.last_mode = mode;
   saveSettings();
   await Promise.all([loadDrives(), loadGames()]);
@@ -153,18 +200,20 @@ function setPicks(game, files) {
     game.files.forEach((f) => (f.ticked = ids.has(f.id)));
   }
   game.picked = files !== null;
-  const mode = state.mode;
+  const { mode, load } = state;
   const before = state.saving.get(game.id) ?? Promise.resolve();
   const save = before.then(async () => {
     if (game.latest !== save) return; // a newer tick will save everything
     try {
-      const saved = await invoke("set_picks", { mode, game: game.id, files });
+      const saved = await invoke("set_picks", { mode, load, game: game.id, files });
       if (game.latest === save) Object.assign(game, saved, { saveError: "" });
     } catch (e) {
       game.saveError = String(e);
     }
     if (game.latest === save) state.saving.delete(game.id);
-    if (mode === state.mode) await loadPreview(false);
+    if (load !== state.load) return;
+    render(); // the files are new objects
+    await loadPreview(false);
   });
   game.latest = save;
   state.saving.set(game.id, save);
@@ -176,16 +225,16 @@ const flushPicks = () => Promise.all(state.saving.values());
 
 // ---------------------------------------------------------------- drawing
 
-function selectedVolume() {
-  for (const d of state.drives)
-    for (const v of d.volumes) if (v.volume.root && v.volume.root === state.root) return { drive: d, view: v };
-  return null;
-}
+const selectedVolume = () => volumesOf(state.drives).find((v) => v.root === state.root && v.key === state.key) ?? null;
+/** The selected drive, for commands that check that it is still the same one. */
+const selectedDrive = () => selectedVolume()?.drive.drive ?? null;
 
 function notices() {
   const out = [];
-  const add = (text, bad, ...buttons) => out.push(h(bad ? "div.bad" : "div", {}, h("span.grow", {}, text), buttons));
-  if (state.error) add(state.error, true, h("button", { onclick: () => { state.error = ""; reload(); } }, "Try again"));
+  const add = (text, bad, ...buttons) => out.push(h(bad ? "div.bad" : "div", {}, h("span.grow", {}, text), buttons.filter(Boolean)));
+  const errors = [...new Set(Object.values(state.errors))];
+  errors.forEach((e, i) => add(e, true, i === 0 && h("button", { onclick: () => { state.errors = {}; reload(); } }, "Try again")));
+  if (state.notice) add(state.notice, true, h("button", { onclick: () => { state.notice = null; render(); } }, "OK"));
   const broken = state.games?.filter((g) => g.saveError) ?? [];
   if (broken.length) add(`Picks not saved in RomM for ${broken.map((g) => g.title).join(", ")}. ${broken[0].saveError}`, true,
     h("button", { onclick: () => broken.forEach((g) => setPicks(g, g.picked ? ticked(g) : null)) }, "Save again"));
@@ -194,7 +243,7 @@ function notices() {
     h("button", { onclick: () => { state.update = null; render(); } }, "Not now"));
   const volume = selectedVolume();
   const format = () => h("button", { onclick: () => formatDialog(volume.drive) }, "Format…");
-  volume?.view.problems.forEach((p) => add(p, true, p.includes("needs FAT32") && format()));
+  volume?.view.problems.forEach((p, i, all) => add(p, true, volume.view.needs_format && i === all.length - 1 && format()));
   volume?.view.warnings.forEach((w) => add(w, false, format()));
   const check = state.preview?.check;
   check?.problems.forEach((p) => add(p, true, check.needs_setup && h("button", { onclick: copyDialog }, "Copy files…")));
@@ -251,7 +300,8 @@ function versions(game, copy, kept) {
     h("input", {
       type: "checkbox", checked: f.ticked, "data-file": f.id,
       onchange: (e) => {
-        f.ticked = e.target.checked;
+        // After a save, the game has new file objects.
+        game.files.find((now) => now.id === f.id).ticked = e.target.checked;
         setPicks(game, ticked(game));
       },
     }),
@@ -268,7 +318,7 @@ function versions(game, copy, kept) {
         h("button.link", { onclick: () => setPicks(game, []) }, "Select none"),
         game.picked && h("button.link", { onclick: () => setPicks(game, null) }, "Back to default"),
       ],
-      state.mode !== "everdrive" && state.preview?.backup && game.files.some((f) => kept.has(f.id))
+      MODES[state.mode].saves_in_games && state.preview?.backup && game.files.some((f) => kept.has(f.id))
         && h("button.link", { onclick: () => restoreDialog(game) }, "Restore a save…")),
     game.files.map(row),
     game.unusable.map((u) => h("div.version.dim", {}, u)));
@@ -280,12 +330,12 @@ const coverQueue = new IntersectionObserver((entries) => {
     if (!isIntersecting) continue;
     coverQueue.unobserve(target);
     const key = target.dataset.cover;
-    const [mode, id] = key.split(":");
+    const [mode, id] = key.split(":"), { load } = state;
     covers.set(key, "");
-    invoke("cover", { mode, game: Number(id) }).then((url) => {
+    invoke("cover", { mode, load, game: Number(id) }).then((url) => {
       covers.set(key, url);
       document.querySelectorAll(`[data-cover="${key}"]`).forEach((el) => el.replaceWith(h("img.cover", { src: url, alt: "" })));
-    }).catch(() => {}); // the letter stays
+    }).catch(() => load !== state.load && covers.delete(key)); // otherwise the letter stays
   }
 });
 
@@ -303,8 +353,8 @@ function coverOf(game) {
 function emptyText() {
   if (!state.settings.server || !state.hasToken)
     return ["Connect to your RomM server to begin.", h("br"), h("button.primary", { onclick: settingsDialog }, "Open settings")];
-  if (state.error) return "";
-  if (!modeSettings().collection && !LIBRARY[state.mode]) return "Choose the collection to copy.";
+  if (state.errors.games || state.errors.collections) return "";
+  if (!modeSettings().collection && !MODES[state.mode].library) return "Choose the collection to copy.";
   if (!state.games) return "Loading games…";
   return state.games.length ? "No games match." : modeSettings().collection ? "This collection has no games." : "RomM has no games for this platform.";
 }
@@ -314,7 +364,7 @@ function render() {
   document.documentElement.dataset.mode = state.mode;
   document.querySelectorAll("[data-mode]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.mode === state.mode)));
 
-  $("collection").replaceChildren(h("option", { value: "" }, LIBRARY[state.mode] ?? "Choose…"),
+  $("collection").replaceChildren(h("option", { value: "" }, MODES[state.mode].library ? "Whole library" : "Choose…"),
     ...state.collections.map((c) => h("option", { value: c.id }, `${c.name} (${c.rom_count})`)));
   $("collection").value = modeSettings().collection ?? "";
 
@@ -353,7 +403,7 @@ function render() {
 
   $("count").textContent = state.games ? plural(shown.length, "game") : "";
   $("summary").textContent = !state.games ? "" : !state.root ? "Choose a drive to see what is missing."
-    : !plan ? "Reading the drive…"
+    : !plan ? (state.errors.preview ? "The drive could not be read." : "Reading the drive…")
     : [`${plural(plan.copy.length, "file")} to copy (${size(plan.copy_size)})`, `${plan.kept.length} already on the drive`,
        plan.moves.length && `${plan.moves.length} in another place`,
        plan.removable.length && `${plan.removable.length} no longer needed`].filter(Boolean).join(" · ");
@@ -364,20 +414,27 @@ function render() {
 // ---------------------------------------------------------------- syncing
 
 async function reviewDialog() {
-  $("sync").disabled = true;
+  // The dialog also keeps everything else from changing in the meantime.
+  const id = dialog("Review", [h("p", {}, "Comparing the drive with RomM…")], [closeButton("Cancel")]);
+  const { mode, root, key } = state;
   await flushPicks();
-  await loadPreview(true);
-  if (!state.preview || problems()) return;
+  if (key) await loadDrives();
+  const same = state.root === root && state.key === key;
+  while (same && isShown(id) && !(await loadPreview(true)));
+  if (!isShown(id)) return;
+  if (!same) return showError("Review", "The drive has changed or is not there any more. Choose it again.");
+  if (!state.preview || problems()) return closeDialog(); // the page says why
+  const drive = selectedDrive(), { load } = state, { revision } = state.preview, { saves_in_games } = MODES[mode];
   const { plan, backup } = state.preview;
   const boxes = plan.removable.map((r) => ({ r, box: h("input", { type: "checkbox", disabled: !backup }) }));
   const moves = plan.moves.map((m) => ({ m, box: h("input", { type: "checkbox" }) }));
   const names = (items) => h("ul.list", {}, items.map((i) => h("li", {}, i)));
   const all = (list) => h("button.link", { onclick: () => list.forEach((b) => (b.box.checked = true)) }, "Select all");
   const go = () => runJob("Syncing", "run_sync",
-    { mode: state.mode, root: state.root, delete: boxes.filter((b) => b.box.checked).map((b) => b.r.rel),
+    { mode, load, revision, root, drive, delete: boxes.filter((b) => b.box.checked).map((b) => b.r.rel),
       moves: moves.filter((b) => b.box.checked).map((b) => b.m.from) }, syncResult, () => selectedVolume() && [ejectButton()]);
-  dialog(`Sync to ${state.root}`, [
-    backup ? h("p", {}, state.mode === "everdrive" ? "First, your saves and all files that RomM does not have are backed up to " : "First, new and changed files on the drive are backed up to ", h("b", {}, backup), ".")
+  dialog(`Sync to ${[root, selectedVolume()?.view.volume.label, drive && `(${drive.name})`].filter(Boolean).join(" ")}`, [
+    backup ? h("p", {}, !saves_in_games ? "First, your saves and all files that RomM does not have are backed up to " : "First, new and changed files on the drive are backed up to ", h("b", {}, backup), ".")
       : h("div.note", {}, "No backup folder is set, so saved games on the drive are not backed up. ",
           h("button.link", { onclick: settingsDialog }, "Choose one in Settings")),
     h("h3", {}, plan.copy.length ? `Copy ${plural(plan.copy.length, "file")} (${size(plan.copy_size)})` : "Nothing to copy"),
@@ -389,15 +446,19 @@ async function reviewDialog() {
     ],
     boxes.length > 0 && [
       h("h3", {}, `No longer needed (${boxes.length})`),
-      h("p.dim", {}, backup ? "Tick what to delete from the drive. It is only deleted if the backup has an identical copy. " : "Deleting needs a backup folder.", backup && all(boxes)),
+      h("p.dim", {}, backup ? `Tick what to delete from the drive. It is only deleted if the backup ${saves_in_games ? "" : "or RomM "}has an identical copy. ` : "Deleting needs a backup folder.", backup && all(boxes)),
       h("ul.list", {}, boxes.map(({ r, box }) => h("li", {}, h("label", {}, box, h("span.path", {}, r.rel), h("span.chip", {}, r.why))))),
+    ],
+    plan.differs.length > 0 && [
+      h("h3", {}, `Not the same as in RomM (${plan.differs.length})`),
+      h("p.dim", {}, "These may be damaged, or an older version than RomM has now. They stay as they are. To get RomM's version, delete them from the drive yourself and sync again."),
+      names(plan.differs),
     ],
     plan.own.length > 0 && [
       h("h3", {}, `Your own files (${plan.own.length})`),
       h("p.dim", {}, "These did not come from RomM and are left alone."), names(plan.own),
     ],
   ], [closeButton("Cancel"), h("button.primary", { onclick: go }, backup ? "Back up and sync" : "Sync without backup")]);
-  render();
 }
 
 function syncResult(r) {
@@ -425,6 +486,7 @@ async function runJob(title, command, args, result, buttons = () => null) {
     if (e.kind === "warning") warnings.append(h("div.note", {}, e.text));
   };
   dialog(title, [phase, bar, detail, warnings], [command === "format_drive" ? null : stop].filter(Boolean), { locked: true });
+  state.jobs++;
   try {
     const r = await invoke(command, args);
     dialog("Done", [result(r), warnings], [buttons() ?? [], closeButton()].flat());
@@ -432,6 +494,7 @@ async function runJob(title, command, args, result, buttons = () => null) {
     dialog("Stopped", [h("div.note.bad", {}, String(e)), warnings], [closeButton()]);
   }
   onJob = () => {};
+  state.jobs--;
   await loadDrives();
   await loadPreview(true);
 }
@@ -445,20 +508,20 @@ function when(stamp) {
 }
 
 async function restoreDialog(game) {
-  const { mode, root } = state;
+  const { mode, load, root } = state, drive = selectedDrive();
   const title = `Restore a save of ${game.title}`;
-  dialog(title, [h("p", {}, "Looking in the backup…")], [closeButton("Cancel")]);
+  const id = dialog(title, [h("p", {}, "Looking in the backup…")], [closeButton("Cancel")]);
   let files;
   try {
-    files = await invoke("history", { mode, root, game: game.id });
+    files = await invoke("history", { mode, load, root, game: game.id });
   } catch (e) {
-    return showError(title, e);
+    return isShown(id) && showError(title, e);
   }
-  if (!$("dialog").open) return; // cancelled
+  if (!isShown(id)) return; // cancelled
   const row = (rel, v) => h("div.row.save", {},
     h("span.path", {}, v.from === "current" ? "Last backup" : `Until ${when(v.from)}`, v.original && h("span.dim", {}, " · as it came from RomM")),
     h("button", {
-      onclick: () => runJob("Restoring", "restore", { mode, root, game: game.id, rel, version: v },
+      onclick: () => runJob("Restoring", "restore", { mode, load, root, drive, game: game.id, rel, version: v },
         () => h("p", {}, "The saved version is back on the drive. The one it replaced is in the backup.")),
     }, "Restore"));
   const found = files.filter((f) => f.versions.length);
@@ -475,12 +538,19 @@ const ejectButton = (root = state.root) => h("button", { onclick: () => eject(ro
 
 async function eject(root) {
   dialog("Ejecting", [h("p", {}, "Finishing up…")], [], { locked: true });
+  state.jobs++;
   try {
     await invoke("eject", { root });
   } catch (e) {
     return showError("The drive was not ejected", e);
+  } finally {
+    state.jobs--;
   }
-  if (state.root === root) Object.assign(state, { root: "", used: true });
+  state.ejected = volumesOf(state.drives).find((v) => v.root === root)?.key ?? "";
+  if (state.root === root) {
+    dropPreview();
+    choose({ root: "", key: "" });
+  }
   dialog("Ejected", [h("p", {}, "You can unplug the drive now.")], [closeButton()]);
   await loadDrives();
   await loadPreview(true);
@@ -499,34 +569,39 @@ function toolsDialog() {
       [diskSize(d.drive.size), ...d.volumes.map((v) => `${v.volume.root} ${v.volume.label} ${v.volume.fs}`.trim())].join(" · "),
       [d.volumes.some((v) => v.volume.root) && ejectButton(d.volumes.find((v) => v.volume.root).volume.root),
         h("button", { onclick: () => formatDialog(d) }, "Format…")])),
+    h("h3", {}, "Problems"),
+    row("Log", "What the last sync or other job did. Add it when you report a problem. It has the names of your games.",
+      h("button", { onclick: () => invoke("open_log").catch((e) => showError("Log", e)) }, "Open log")),
   ], [closeButton()]);
 }
 
 async function copyDialog() {
+  const { root } = state, drive = selectedDrive();
   const from = await invoke("pick_folder", { title: "Folder to copy from" }).catch((e) => showError("Copy files", e));
   if (!from) return;
   dialog("Copy files to the drive", [
-    h("p", {}, "Copy everything in ", h("b", {}, from), " to ", h("b", {}, state.root), "?"),
+    h("p", {}, "Copy everything in ", h("b", {}, from), " to ", h("b", {}, root), "?"),
     h("p.dim", {}, "Files that are already on the drive are not replaced. To restore a backup, choose the folder named “current”."),
   ], [closeButton("Cancel"), h("button.primary", {
-    onclick: () => runJob("Copying", "copy_to_drive", { from, root: state.root }, (n) => h("p", {}, `Copied ${plural(n, "file")}.`)),
+    onclick: () => runJob("Copying", "copy_to_drive", { from, root, drive }, (n) => h("p", {}, `Copied ${plural(n, "file")}.`)),
   }, "Copy")]);
 }
 
 async function formatDialog(d) {
   const { drive, confirm } = d;
-  dialog("Format", [h("p", {}, "Checking the drive…")], [closeButton("Cancel")]);
+  const id = dialog("Format", [h("p", {}, "Checking the drive…")], [closeButton("Cancel")]);
   let notes;
   try {
     notes = await invoke("check_format", { drive });
   } catch (e) {
-    return showError("This drive is not formatted", e);
+    return isShown(id) && showError("This drive is not formatted", e);
   }
+  if (!isShown(id)) return; // cancelled
   const input = h("input", { type: "text", autocomplete: "off", spellcheck: false, oninput: () => (go.disabled = input.value.trim() !== confirm) });
   const go = h("button.danger", {
     disabled: true,
     onclick: () => runJob("Formatting", "format_drive", { mode: state.mode, drive, typed: input.value },
-      () => h("p", {}, "The drive is now FAT32. If it does not show up, unplug it and plug it in again.")),
+      () => delete state.used[state.mode] && h("p", {}, "The drive is now FAT32. If it does not show up, unplug it and plug it in again.")),
   }, "Erase and format");
   dialog(`Format ${drive.name}?`, [
     h("div.note.bad", {}, `This permanently erases everything on ${drive.name} (${diskSize(drive.size)}).`),
@@ -561,10 +636,10 @@ function settingsDialog() {
     };
     show(draft[mode].backup);
     const choose = async () => {
-      const f = await invoke("pick_folder", { title: `Backup folder for the ${EMULATOR[mode]}` }).catch((e) => say(e, true));
+      const f = await invoke("pick_folder", { title: `Backup folder for the ${MODES[mode].name}` }).catch((e) => say(e, true));
       if (f) show(f);
     };
-    return h("div.row", {}, h("b", {}, EMULATOR[mode]), path, h("button", { onclick: choose }, "Choose…"), clear);
+    return h("div.row", {}, h("b", {}, MODES[mode].name), path, h("button", { onclick: choose }, "Choose…"), clear);
   };
   const layoutRow = (mode, game, files, other = "Tapper") => {
     const layout = draft[mode].layout;
@@ -575,18 +650,22 @@ function settingsDialog() {
       const letter = (name) => (layout.letters ? `${name[0]}/` : "");
       example.textContent = `Example: ${letter(game)}${place} and ${letter(other)}${single}`;
     };
-    const select = h("select", { "aria-label": `Folders on the ${EMULATOR[mode]}`, "data-layout": mode, onchange: () => { layout.folders = select.value; show(); } },
+    const select = h("select", { "aria-label": `Folders on the ${MODES[mode].name}`, "data-layout": mode, onchange: () => { layout.folders = select.value; show(); } },
       h("option", { value: "never" }, "Flat, no game folders"),
       h("option", { value: "always" }, "A folder for every game"),
       h("option", { value: "several" }, "A folder for games with several files"));
     select.value = layout.folders;
     const letters = h("input", { type: "checkbox", checked: layout.letters, "data-letters": mode, onchange: () => { layout.letters = letters.checked; show(); } });
     show();
-    return [h("div.row", {}, h("b", {}, EMULATOR[mode]), select, h("label.row", {}, letters, "Group by first letter")), example];
+    return [h("div.row", {}, h("b", {}, MODES[mode].name), select, h("label.row", {}, letters, "Group by first letter")), example];
   };
   const save = async () => {
-    go.disabled = true;
+    const folders = Object.keys(MODES).map((m) => draft[m].backup).filter(Boolean);
+    if (new Set(folders).size < folders.length) return say("Two devices have the same backup folder. Choose one for each, or their files get mixed.", true);
+    // Not halfway: the new server and its collections belong together.
+    locked = go.disabled = cancel.disabled = true;
     try {
+      await flushPicks();
       let warning = null;
       if (token.value.trim() || server.value.trim() !== state.settings.server || !state.collections.length) {
         say("Connecting…");
@@ -594,7 +673,7 @@ function settingsDialog() {
         state.collections = r.collections;
         state.hasToken = true;
         if (r.server !== state.settings.server) {
-          for (const m of Object.keys(EMULATOR)) draft[m].collection = null;
+          for (const m of Object.keys(MODES)) draft[m].collection = null;
           covers.clear();
         }
         draft.server = r.server;
@@ -604,15 +683,15 @@ function settingsDialog() {
       await invoke("save_settings", { settings: draft });
       state.settings = draft;
       showTheme(draft.theme);
-      state.error = "";
+      state.errors = {};
       warning ? showError("Settings", warning) : closeDialog();
       await reload();
     } catch (e) {
       say(String(e), true);
-      go.disabled = false;
+      locked = go.disabled = cancel.disabled = false;
     }
   };
-  const go = h("button.primary", { onclick: save }, "Save");
+  const go = h("button.primary", { onclick: save }, "Save"), cancel = closeButton("Cancel");
   dialog("Settings", [
     h("div.row", {}, h("label.field", {}, "Theme", theme)),
     h("label.stack", {}, "RomM server", server),
@@ -622,7 +701,7 @@ function settingsDialog() {
       h("button.link", { onclick: () => invoke("open_token_page", { server: server.value }).catch((e) => say(e, true)) }, "Open RomM's token page")),
     h("h3", {}, "Backup folders"),
     h("p.dim", {}, "Before each sync, new and changed files on the drive are copied here, so saved games are kept."),
-    Object.keys(EMULATOR).map(backupRow),
+    Object.keys(MODES).map(backupRow),
     h("h3", {}, "Folder layout"),
     layoutRow("gotek", "Lotus", ["Lotus (Disk 1 of 2).adf"]), layoutRow("pi1541", "Robocop", ["Robocop side A.d64"]),
     layoutRow("everdrive", "Sonic", ["Sonic (W) [!].gen"], "Zoop"),
@@ -634,33 +713,42 @@ function settingsDialog() {
     h("h3", {}, "New versions"),
     h("div.row", {}, h("label.row", {}, option("updates"), `Look for a new version on GitHub at start. This is ${first.version}`)),
     message,
-  ], [closeButton("Cancel"), go]);
+  ], [cancel, go]);
 }
 
 // ---------------------------------------------------------------- start
 
 async function reload() {
+  await flushPicks();
   if (!state.collections.length) await loadCollections();
   await Promise.all([loadDrives(), loadGames()]);
   await loadPreview(true);
 }
 
 $("collection").onchange = async (e) => {
+  const { mode } = state;
+  state.settings[mode].collection = Number(e.target.value) || null;
+  dropPreview();
   await flushPicks();
-  modeSettings().collection = Number(e.target.value) || null;
   saveSettings();
-  loadGames();
+  if (mode !== state.mode) return;
+  await loadGames();
+  await loadPreview(true);
 };
 $("drive").onchange = async (e) => {
-  if (e.target.value === FOLDER) {
-    const folder = await invoke("pick_folder", { title: `Folder to use as the ${EMULATOR[state.mode]} drive` }).catch((err) => showError("Folder", err));
-    if (folder) {
-      state.root = modeSettings().folder = folder;
+  const { mode } = state;
+  let { value } = e.target;
+  if (value === FOLDER) {
+    value = await invoke("pick_folder", { title: `Folder to use as the ${MODES[mode].name} drive` }).catch((err) => showError("Folder", err));
+    if (mode !== state.mode) return;
+    if (value) {
+      modeSettings().folder = value;
       saveSettings();
-    }
-  } else state.root = e.target.value;
-  state.preview = null;
-  state.error = "";
+    } else value = state.root;
+  }
+  const volume = volumesOf(state.drives).find((v) => v.root === value);
+  choose({ root: value, key: volume?.key ?? "" });
+  dropPreview();
   render();
   loadPreview(true);
 };
@@ -672,10 +760,9 @@ $("open-settings").onclick = settingsDialog;
 document.querySelectorAll(".modes button").forEach((b) => (b.onclick = () => switchMode(b.dataset.mode)));
 
 const first = await invoke("start");
-Object.assign(state, { settings: first.settings, hasToken: first.has_token, mode: first.settings.last_mode });
+MODES = Object.fromEntries(first.modes.map((m) => [m.id, m]));
+Object.assign(state, { notice: first.notice, settings: first.settings, hasToken: first.has_token, mode: first.settings.last_mode });
 showTheme(state.settings.theme);
-// Undo an unsaved theme. The event can come late, when another dialog is already open: leave that one alone.
-$("dialog").addEventListener("close", () => $("dialog").open || showTheme(state.settings.theme));
 render();
 if (state.settings.updates) invoke("check_update").then((v) => { state.update = v; render(); }).catch(() => {}); // offline, perhaps
 await reload();

@@ -16,9 +16,9 @@
     "active": true,
     "targets": ["nsis", "deb", "rpm", "appimage", "dmg"],
     "category": "Utility",
-    "shortDescription": "Sync RomM collections to a Gotek or Pi1541",
+    "shortDescription": "Sync RomM games to a Gotek, Pi1541 or EverDrive",
     "license": "MIT",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
-    "linux": { "deb": { "depends": ["dosfstools", "fdisk"] }, "rpm": { "depends": ["dosfstools"] } }
+    "linux": { "deb": { "depends": ["dosfstools", "fdisk", "udisks2"] }, "rpm": { "depends": ["dosfstools", "udisks2"] } }
   }
 }

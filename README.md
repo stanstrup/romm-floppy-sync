@@ -71,6 +71,9 @@ The token is kept in your system's password store.
 Each sync backs up the drive, deletes what you ticked for deletion, and then copies what is missing.
 If it is interrupted, sync again: it continues where it stopped.
 
+If you unplug the drive or put in another one, the app asks you to choose again. It never switches to
+another drive by itself.
+
 ### Picks
 
 Your picks are saved as a private note on the game in RomM, titled `gotek`, `pi1541` or
@@ -104,21 +107,25 @@ again. To move them, tick them in the review. They are moved in the backup too.
 ### Deleting
 
 Versions you untick and games you remove from the collection stay on the drive until you tick them
-under **No longer needed** in the review. They are only deleted if the backup has an identical copy, or for an EverDrive, if RomM has.
+under **No longer needed** in the review. They are only deleted if the backup has an identical copy, or
+for an EverDrive, if RomM has.
+
+The review also lists games that are **not the same as in RomM**: damaged ones, and ones that RomM has
+replaced. They stay as they are. To get RomM's version, delete them from the drive yourself and sync again.
 
 The app keeps a list of the files it knows in `.romm-floppy-sync.json` on the drive. Without that
-file, games that have left the collection count as your own.
+file, games that have left the collection and unpacked `.zip` games count as your own.
 
 ### Backups
 
 In the backup folder, `current` mirrors the drive, and `older` has the previous version of every file
-that changed, by date and time. Nothing in it is ever deleted.
+that changed, by date and time. Nothing in it is ever deleted. Use a separate backup folder for each
+device, and for each stick or card if you have several.
 
 To go back to an older save, open the game and choose **Restore a save**. What is on the drive goes to
 the backup first, so you can change back.
 
-To restore everything to an empty
-drive, use **Drive tools > Copy files** and choose the folder `current`.
+To restore everything to an empty drive, use **Drive tools > Copy files** and choose the folder `current`.
 
 ## The modes
 
@@ -166,11 +173,12 @@ it is ticked too, so look for `[b]` and `[v …]` in the name.
 **This erases the whole drive.** To protect you, the app:
 
 - only lists removable drives, never one your system runs from
-- refuses if it finds games on the drive, because they may hold saved games
-- refuses drives over 256 GB, unless they are empty
+- refuses if it finds games or saves on the drive
+- refuses drives over 256 GB, unless they are empty and every partition can be read
 - asks you to type the name of the drive
 
 The new partition is at most 32 GB. On Linux, formatting needs `pkexec`, `sfdisk` and `mkfs.vfat`.
+Ejecting needs `udisksctl`.
 
 ## Problems
 
@@ -182,7 +190,11 @@ The new partition is at most 32 GB. On Linux, formatting needs `pkexec`, `sfdisk
 | Cannot read a folder, the drive may be damaged | Copy off what you need, then let your system check it for errors. If it happens again, replace it. |
 | The backup folder is not available | Connect the network drive, or choose another folder. |
 | `checksum mismatch` | The download was damaged and not kept. Sync again. |
+| The drive has changed, or your picks have changed | Something is not as it was in the review, so nothing was done. Review again. |
 | The Gotek shows no games | Check that it runs FlashFloppy and the stick is FAT32. |
+
+If you [report a problem](https://github.com/stanstrup/romm-floppy-sync/issues), add the log of the last
+job from **Drive tools > Open log**. It has the names of your games.
 
 ## New versions
 
@@ -208,9 +220,20 @@ npx tauri build    # make an installer
 | `tests/ui` | Drives the real app against a fake RomM server, and makes the screenshots |
 
 ```
-cargo test -p floppy-core                        # core tests
-cargo build -p romm-floppy-sync && node tests/ui/run.mjs    # interface test, Windows only
+cargo test                                                  # core and app
+node --test tests/ui/tags.test.mjs tests/ui/drives.test.mjs # parts of the interface
+cargo build -p romm-floppy-sync && node tests/ui/run.mjs    # the whole app, Windows only
 ```
+
+The last one puts its screenshots in `target`. With `UI_TEST_SHOTS=docs` it replaces those above.
+
+**To add a device,** start with `Mode` in `core/src/mode.rs`; the compiler shows most of the rest. It does
+not show these: `Mode::ALL`, `platforms` and `saves_in_games` in the same file, the default layout in
+`app/src/settings.rs`, the checks for one device in `plan.rs`, `picks.rs`, `sync.rs` and `drive.rs`, the
+button in `ui/index.html`, its colour in `ui/style.css`, the example in the settings in `ui/main.js`, and
+the abbreviations in `ui/tags.js`.
+
+**To release,** set the version in `Cargo.toml` and push a tag with the same version, such as `v0.6.0`.
 
 ## Licence
 

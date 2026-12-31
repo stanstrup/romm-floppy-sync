@@ -46,6 +46,7 @@ jobs:
           node-version: 24
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked -p romm-floppy-sync
+      - run: cargo test --locked -p romm-floppy-sync -- --include-ignored
       - run: node --test tests/ui/tags.test.mjs tests/ui/drives.test.mjs
       - run: node tests/ui/run.mjs
       - if: failure()
@@ -54,6 +55,16 @@ jobs:
           name: interface-failure
           path: target/failed.png
           if-no-files-found: ignore
+
+  version:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag must be the version of the program
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has $version"; exit 1; }
 
   bundle:
     strategy:
@@ -92,7 +103,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, interface, bundle]
+    needs: [version, test, interface, bundle]
     runs-on: ubuntu-latest
     permissions:
       contents: write
