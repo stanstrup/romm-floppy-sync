@@ -43,6 +43,8 @@ pub struct Rom {
     /// The whole game is gone. RomM does not always say so for its files.
     #[serde(default)]
     pub missing_from_fs: bool,
+    #[serde(default)]
+    pub platform_slug: Option<String>,
     /// Not known on older servers.
     #[serde(default)]
     pub has_notes: Option<bool>,
@@ -170,7 +172,9 @@ impl Romm {
             return Ok(vec![]); // without a filter, RomM would answer with every game it has
         }
         let mut roms = self.pages(&ids.join("&"))?;
-        roms.retain(|r| !r.missing_from_fs);
+        // Older servers ignore the filter and answer with every platform.
+        let wanted = |r: &Rom| r.platform_slug.as_deref().is_none_or(|s| slugs.contains(&s));
+        roms.retain(|r| !r.missing_from_fs && wanted(r));
         Ok(roms)
     }
 

@@ -1,9 +1,10 @@
 //! Finding USB sticks and SD cards, and formatting them. The work is done by the tools of the
 //! operating system: PowerShell, lsblk and mkfs.vfat, or diskutil.
 
-use crate::files::walk;
+use crate::files::{exists, join, walk};
 use crate::mode::Mode;
 use crate::names::suffix;
+use crate::plan::Manifest;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -19,8 +20,11 @@ pub struct Volume {
     /// Where it can be opened, such as `F:\` or `/media/me/GOTEK`. Empty if it is not mounted.
     pub root: String,
     pub label: String,
-    /// "FAT32", or what the system calls it. Empty if it is unformatted.
+    /// "FAT32", or what the system calls it. Empty if it is unformatted, or not readable here.
     pub fs: String,
+    /// Tells apart cards that look the same. Changes when it is formatted.
+    #[serde(default)]
+    pub serial: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,6 +67,20 @@ fn run(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Whether formatting would help.
+pub fn needs_format(mode: Mode, volume: &Volume) -> bool {
+    let exfat = mode == Mode::Everdrive && volume.fs.eq_ignore_ascii_case("exFAT") && !volume.root.is_empty();
+    volume.fs != "FAT32" && !exfat
+}
+
+/// The drive that was shown must still be there, and not another one in its place.
+pub fn verify(expected: &Drive, now: Vec<Drive>) -> Result<()> {
+    if !now.contains(expected) {
+        bail!("The drive has changed or is not there any more, so nothing was done. Refresh and choose it again.");
+    }
+    Ok(())
+}
+
 /// Problems and warnings about the drive itself, for one of its volumes.
 pub fn check(mode: Mode, drive: &Drive, volume: &Volume) -> (Vec<String>, Vec<String>) {
     let (mut problems, mut warnings) = (vec![], vec![]);
@@ -71,13 +89,13 @@ pub fn check(mode: Mode, drive: &Drive, volume: &Volume) -> (Vec<String>, Vec<St
             "This stick uses {}-byte sectors, and FlashFloppy can only read 512. Formatting cannot \
              change that, so use another stick.", drive.sector));
     }
-    if mode == Mode::Everdrive && volume.fs.eq_ignore_ascii_case("exFAT") && !volume.root.is_empty() {
-        warnings.push("The card is exFAT. Some EverDrives can only read FAT32.".into());
-    } else if volume.fs != "FAT32" {
+    if needs_format(mode, volume) {
         let is = if volume.fs.is_empty() { "not formatted" } else { &volume.fs };
         problems.push(format!("The drive is {is}, but {} needs FAT32.", mode.emulator()));
     } else if volume.root.is_empty() {
         problems.push("The drive is not mounted. Open it in your file manager, then refresh.".into());
+    } else if volume.fs != "FAT32" {
+        warnings.push("The card is exFAT. Some EverDrives can only read FAT32.".into());
     }
     if drive.table == "GPT" {
         warnings.push(format!(
@@ -89,25 +107,34 @@ pub fn check(mode: Mode, drive: &Drive, volume: &Volume) -> (Vec<String>, Vec<St
 /// Check that a disk may be erased. Returns what the user should know first.
 pub fn check_format(drive: &Drive) -> Result<Vec<String>> {
     let mut notes = vec![];
+    // Encrypted and foreign partitions look the same as unformatted ones.
+    let mut unknown = |v: &Volume| -> Result<()> {
+        if drive.size > MAX_FORMAT_SIZE {
+            bail!("{} is {} GB, and has a partition that could not be looked at. Disks over {} GB are only \
+                   formatted when they are empty.", drive.name, drive.size >> 30, MAX_FORMAT_SIZE >> 30);
+        }
+        let what = [v.root.as_str(), v.fs.as_str(), v.label.as_str()].iter().filter(|s| !s.is_empty())
+            .copied().collect::<Vec<_>>().join(" ");
+        let what = if what.is_empty() { String::new() } else { format!(" ({what})") };
+        notes.push(format!("A partition{what} could not be looked at. It may be unformatted, encrypted or for another system."));
+        Ok(())
+    };
+    let mut found = vec![];
     for v in &drive.volumes {
         if v.root.is_empty() {
-            if !v.fs.is_empty() {
-                notes.push(format!("Its {} partition {} could not be looked at.", v.fs, v.label).replace("  ", " "));
-            }
+            unknown(v)?;
             continue;
         }
-        let files = match walk(Path::new(&v.root), &|_| false) {
-            Ok(f) => f,
-            Err(_) if v.fs.is_empty() => continue, // unformatted
+        match walk(Path::new(&v.root), &|_| false) {
+            Ok(files) => found.push((v, files)),
+            Err(_) if v.fs.is_empty() => unknown(v)?,
             Err(e) => bail!("Could not check {} for disk images ({e:#}), so it is not formatted.", v.root),
-        };
-        let image = files.iter().find(|f| {
-            let ext = suffix(f);
-            // Many other files have these names too, such as a Pi1541's own kernel.
-            let vague = [".img", ".zip", ".bin", ".md", ".rom"].contains(&ext.as_str());
-            !vague && Mode::ALL.iter().any(|m| m.is_playable(&ext))
-        });
-        if let Some(image) = image {
+        }
+    }
+    for (v, files) in found {
+        let saves = files.iter().find(|f| holds_save(&files, f)).cloned();
+        let ours = || Manifest::load(Path::new(&v.root)).files.into_keys().find(|f| exists(&join(Path::new(&v.root), f)));
+        if let Some(image) = saves.or_else(ours) {
             bail!("{} has games ({image}), which may hold saved games. Back them up and delete \
                    them first.", v.root);
         }
@@ -120,6 +147,21 @@ pub fn check_format(drive: &Drive) -> Result<Vec<String>> {
         }
     }
     Ok(notes)
+}
+
+/// Whether a file may be a game or a save. Some kinds only count on a drive that is clearly for
+/// that device: a Pi1541 has its own kernel.img, and many projects have .md files.
+fn holds_save(files: &[String], file: &str) -> bool {
+    let (ext, low) = (suffix(file), file.to_lowercase());
+    let inside = |dirs: &[&str], f: &str| f.split_once('/').is_some_and(|(top, _)| dirs.contains(&top.to_lowercase().as_str()));
+    let cartridge = Mode::Everdrive.system_dirs();
+    match ext.as_str() {
+        ".srm" => true,
+        ".zip" => false,
+        ".img" => files.iter().any(|f| f.eq_ignore_ascii_case("ff.cfg") || inside(&["ff"], f)),
+        ".bin" | ".md" | ".rom" => files.iter().any(|f| inside(cartridge, f)) && !inside(cartridge, &low),
+        ext => Mode::ALL.iter().any(|m| m.is_playable(ext)),
+    }
 }
 
 /// Erase a disk and make it FAT32. `typed` must be the confirm phrase.
@@ -171,13 +213,17 @@ pub mod windows {
     const LIST: &str = r#"
         $removable = @(Get-CimInstance Win32_DiskDrive | Where-Object MediaType -like 'Removable*' |
             ForEach-Object Index)
+        $serials = @{}
+        Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2 or DriveType=3' | ForEach-Object {
+            $serials[$_.DeviceID] = $_.VolumeSerialNumber }
         $r = @(Get-Disk | Where-Object { ($_.BusType -in 'USB','SD','MMC' -or $_.Number -in $removable) -and
                 -not $_.IsSystem -and -not $_.IsBoot } | ForEach-Object {
             $d = $_
             $volumes = @($d | Get-Partition -ErrorAction SilentlyContinue | ForEach-Object {
+                $serial = if ([int][char]$_.DriveLetter) { $serials["$($_.DriveLetter):"] } else { '' }
                 $v = $_ | Get-Volume -ErrorAction SilentlyContinue
                 $root = if ([int][char]$_.DriveLetter) { "$($_.DriveLetter):\" } else { '' }
-                @{ root=$root; label="$($v.FileSystemLabel)"; fs="$($v.FileSystem)" } })
+                @{ root=$root; label="$($v.FileSystemLabel)"; fs="$($v.FileSystem)"; serial="$serial" } })
             $table = if ("$($d.PartitionStyle)" -eq 'RAW') { '' } else { "$($d.PartitionStyle)" }
             @{ id="$($d.Number)"; name="$($d.FriendlyName)".Trim(); size=[uint64]$d.Size
                sector=[uint64]$d.LogicalSectorSize; table=$table; volumes=$volumes } })
@@ -207,8 +253,20 @@ pub mod windows {
         )
     }
 
+    /// Asking for rights can take minutes, and the card may be another one by then.
+    pub fn guard(drive: &Drive) -> String {
+        let hex = |s: &str| s.chars().filter(char::is_ascii_hexdigit).collect::<String>();
+        let same: String = drive.volumes.iter().filter_map(|v| Some((v.root.strip_suffix(":\\")?, hex(&v.serial))))
+            .filter(|(letter, serial)| letter.len() == 1 && !serial.is_empty())
+            .map(|(letter, serial)| format!(
+                " -and (Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='{letter}:'\").VolumeSerialNumber -eq '{serial}'"))
+            .collect();
+        format!("($d.BusType -in 'USB','SD','MMC' -or \
+                 (Get-CimInstance Win32_DiskDrive -Filter \"Index=$n\").MediaType -like 'Removable*'){same}")
+    }
+
     pub fn format(drive: &Drive, label: &str) -> Result<()> {
-        let script = format_script(drive.id.parse()?, drive.size, label, "$d.BusType -in 'USB','SD','MMC'");
+        let script = format_script(drive.id.parse()?, drive.size, label, &guard(drive));
         // The elevated process cannot be read from, so it reports through its exit code and a file.
         let report = std::env::temp_dir().join(format!("romm-floppy-sync-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&report);
@@ -310,6 +368,8 @@ pub mod linux {
         fstype: Option<String>,
         fsver: Option<String>,
         label: Option<String>,
+        #[serde(default)]
+        uuid: Option<String>,
         pttype: Option<String>,
         #[serde(rename = "log-sec")]
         sector: Option<u64>,
@@ -332,7 +392,7 @@ pub mod linux {
                 (f, _) => f.unwrap_or("").to_string(),
             };
             let root = self.mountpoints.iter().flatten().next().cloned().unwrap_or_default();
-            Volume { root, label: self.label.clone().unwrap_or_default(), fs }
+            Volume { root, label: self.label.clone().unwrap_or_default(), fs, serial: self.uuid.clone().unwrap_or_default() }
         }
     }
 
@@ -374,7 +434,7 @@ pub mod linux {
     pub fn list() -> Result<Vec<Drive>> {
         parse(&run(Command::new("lsblk").args([
             "--json", "--bytes", "--output",
-            "NAME,TYPE,SIZE,MODEL,VENDOR,TRAN,RM,RO,FSTYPE,FSVER,LABEL,PTTYPE,LOG-SEC,MOUNTPOINTS",
+            "NAME,TYPE,SIZE,MODEL,VENDOR,TRAN,RM,RO,FSTYPE,FSVER,LABEL,UUID,PTTYPE,LOG-SEC,MOUNTPOINTS",
         ]))?)
     }
 
@@ -457,7 +517,7 @@ pub mod macos {
                 let shown = text(p, "FilesystemUserVisibleName");
                 let fs = if shown.contains("FAT32") { "FAT32".to_string() }
                     else if !shown.is_empty() { shown } else { text(p, "FilesystemType") };
-                Volume { root, label: text(p, "VolumeName"), fs }
+                Volume { root, label: text(p, "VolumeName"), fs, serial: text(p, "VolumeUUID") }
             })
             .collect();
         let number = |key: &str| disk.get(key).and_then(Value::as_unsigned_integer);
@@ -530,7 +590,7 @@ mod tests {
     fn drive(root: &str, size: u64) -> Drive {
         Drive {
             id: "2".into(), name: "Stick".into(), size, sector: 512, table: "MBR".into(),
-            volumes: vec![Volume { root: root.into(), label: "X".into(), fs: "FAT32".into() }],
+            volumes: vec![Volume { root: root.into(), label: "X".into(), fs: "FAT32".into(), serial: "1".into() }],
         }
     }
 
@@ -562,6 +622,50 @@ mod tests {
     }
 
     #[test]
+    fn refuses_to_erase_what_it_cannot_read() {
+        let d = |root: &str, fs: &str, size| {
+            let mut d = drive(root, size);
+            d.volumes[0].fs = fs.into();
+            d
+        };
+        for (root, fs) in [("", ""), ("", "ext4"), ("Q:\\no such folder", "")] {
+            assert_eq!(check_format(&d(root, fs, 8 << 30)).unwrap().len(), 1, "a note: {root} {fs}");
+            assert!(check_format(&d(root, fs, 512 << 30)).is_err(), "{root} {fs}");
+        }
+        let blank = Drive { volumes: vec![], ..drive("", 512 << 30) };
+        assert!(check_format(&blank).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refuses_to_erase_cartridge_games() {
+        let refused = |files: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            for f in files {
+                let path = join(dir.path(), f);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, r#"{"files": {"x/README.txt": ""}}"#).unwrap();
+            }
+            check_format(&drive(dir.path().to_str().unwrap(), 8 << 30)).is_err()
+        };
+        assert!(refused(&["MEGA/os.bin", "S/Sonic.md"]));
+        assert!(refused(&["MEGA/gamedata/sonic.srm"]));
+        assert!(refused(&["FF.CFG", "Game.img"]));
+        assert!(refused(&[crate::files::MANIFEST, "x/README.txt"]), "it came from RomM");
+        assert!(!refused(&[crate::files::MANIFEST, "notes.txt"]), "nothing from RomM is left");
+        assert!(!refused(&["MEGA/os.bin", "MEGA/README.md"]));
+        assert!(!refused(&["project/README.md", "kernel.img", "firmware.bin"]));
+    }
+
+    #[test]
+    fn another_card_is_not_the_same_drive() {
+        let (a, mut b) = (drive("F:\\", 8), drive("F:\\", 8));
+        assert!(verify(&a, vec![b.clone()]).is_ok());
+        b.volumes[0].serial = "2".into();
+        assert!(verify(&a, vec![b]).is_err());
+        assert!(verify(&a, vec![]).is_err());
+    }
+
+    #[test]
     fn checks_drives() {
         let mut d = drive("F:\\", 1);
         assert_eq!(check(Mode::Gotek, &d, &d.volumes[0]), (vec![], vec![]));
@@ -577,12 +681,12 @@ mod tests {
           {"name":"sda","type":"disk","size":500,"model":"SSD","vendor":"ATA","tran":"sata","rm":false,"ro":false,"fstype":null,"fsver":null,"label":null,"pttype":"gpt","log-sec":512,"mountpoints":[null],
            "children":[{"name":"sda1","type":"part","size":1,"model":null,"vendor":null,"tran":null,"rm":false,"ro":false,"fstype":"ext4","fsver":"1.0","label":null,"pttype":"gpt","log-sec":512,"mountpoints":["/"]}]},
           {"name":"sdb","type":"disk","size":8000,"model":"Cruzer ","vendor":"SanDisk ","tran":"usb","rm":true,"ro":false,"fstype":null,"fsver":null,"label":null,"pttype":"dos","log-sec":512,"mountpoints":[null],
-           "children":[{"name":"sdb1","type":"part","size":1,"model":null,"vendor":null,"tran":null,"rm":true,"ro":false,"fstype":"vfat","fsver":"FAT32","label":"GOTEK","pttype":"dos","log-sec":512,"mountpoints":["/media/me/GOTEK"]}]},
+           "children":[{"name":"sdb1","type":"part","size":1,"model":null,"vendor":null,"tran":null,"rm":true,"ro":false,"fstype":"vfat","fsver":"FAT32","label":"GOTEK","uuid":"12AB-34CD","pttype":"dos","log-sec":512,"mountpoints":["/media/me/GOTEK"]}]},
           {"name":"mmcblk0","type":"disk","size":9000,"model":null,"vendor":null,"tran":null,"rm":false,"ro":false,"fstype":null,"fsver":null,"label":null,"pttype":"dos","log-sec":512,"mountpoints":[null],
            "children":[{"name":"mmcblk0p2","type":"part","size":1,"model":null,"vendor":null,"tran":null,"rm":false,"ro":false,"fstype":"ext4","fsver":"1.0","label":null,"pttype":"dos","log-sec":512,"mountpoints":["/"]}]}]}"#;
         let found = linux::parse(json).unwrap();
         assert_eq!(found.len(), 1, "only the USB stick, not disks the system runs from");
         assert_eq!((found[0].name.as_str(), found[0].table.as_str()), ("SanDisk Cruzer", "MBR"));
-        assert_eq!(found[0].volumes[0], Volume { root: "/media/me/GOTEK".into(), label: "GOTEK".into(), fs: "FAT32".into() });
+        assert_eq!(found[0].volumes[0], Volume { root: "/media/me/GOTEK".into(), label: "GOTEK".into(), fs: "FAT32".into(), serial: "12AB-34CD".into() });
     }
 }

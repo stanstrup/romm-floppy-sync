@@ -85,7 +85,8 @@ fn formats_a_virtual_disk() {
         let n: u32 = ps(&format!("(Get-DiskImage '{file}').Number")).parse().unwrap();
         let size = mb << 20;
         let guard = "$d.BusType -eq 'File Backed Virtual'";
-        let bad = drive::windows::format_script(n, size, "PI1541", "$d.BusType -in 'USB','SD','MMC'");
+        let expected = drive::Drive { id: n.to_string(), name: "".into(), size, sector: 512, table: "".into(), volumes: vec![] };
+        let bad = drive::windows::format_script(n, size, "PI1541", &drive::windows::guard(&expected));
         assert!(drive::windows::run_script(&bad).is_err(), "not a USB drive");
         assert!(drive::windows::run_script(&drive::windows::format_script(n, 12345, "X", guard)).is_err(), "other size");
         for _ in 0..2 {
@@ -94,6 +95,15 @@ fn formats_a_virtual_disk() {
                 \"$((Get-Disk {n}).PartitionStyle) $($v.FileSystem) $($v.FileSystemLabel) $([int]($p.Size/1MB)) $([bool]$p.DriveLetter)\""));
             let want = if mb == 300 { "MBR FAT32 PI1541 29" } else { "MBR FAT32 PI1541 32000" };
             assert!(got.starts_with(want) && got.ends_with("True"), "{got}");
+        }
+        // The part of the guard that knows the card by its serial number.
+        let letter = ps(&format!("(Get-Partition -DiskNumber {n}).DriveLetter"));
+        let serial = ps(&format!("(Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='{letter}:'\").VolumeSerialNumber"));
+        for (serial, same) in [(serial.as_str(), "True"), ("0BAD0BAD", "False")] {
+            let v = drive::Volume { root: format!("{letter}:\\"), label: "".into(), fs: "FAT32".into(), serial: serial.into() };
+            let guard = drive::windows::guard(&drive::Drive { volumes: vec![v], ..expected.clone() });
+            let (_, by_serial) = guard.split_once(" -and ").unwrap();
+            assert_eq!(ps(by_serial), same);
         }
         // A virtual disk cannot be ejected, but it can be locked, unless a file is open.
         let root = format!("{}:\\", ps(&format!("(Get-Partition -DiskNumber {n}).DriveLetter")));

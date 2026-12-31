@@ -56,20 +56,13 @@ pub fn to_note(files: &[&RomFile]) -> String {
     files.iter().map(|f| format!("- `{}`", f.file_name)).collect::<Vec<_>>().join("\n")
 }
 
-/// Lines of the note for this mode, or None if there is none. A private note is always the
-/// user's own, so it goes before a public one, which may be someone else's.
+/// Lines of the note for this mode, or None if there is none. Only private notes, which are
+/// always the user's own. A public one may be someone else's.
 pub fn note_lines(mode: Mode, notes: &[Note]) -> Option<Vec<String>> {
-    let ours = |public: bool| {
-        notes
-            .iter()
-            .filter(|n| n.is_public == public)
-            .filter(|n| n.title.trim().eq_ignore_ascii_case(mode.note_title()))
-            .collect::<Vec<_>>()
-    };
-    let mut found = ours(false);
-    if found.is_empty() {
-        found = ours(true);
-    }
+    let found: Vec<&Note> = notes
+        .iter()
+        .filter(|n| !n.is_public && n.title.trim().eq_ignore_ascii_case(mode.note_title()))
+        .collect();
     if found.is_empty() {
         return None;
     }
@@ -102,6 +95,15 @@ pub fn from_note(mode: Mode, rom: &Rom, lines: &[String]) -> (HashSet<i64>, Vec<
         ids.extend(found);
     }
     (ids, unmatched)
+}
+
+/// Picked files that the server has lost for now. They stay in the note, so that they are still
+/// picked when they come back.
+pub fn away(mode: Mode, rom: &Rom, lines: &[String]) -> Vec<RomFile> {
+    let lost = |f: &&RomFile| rom.missing_from_fs || f.missing_from_fs;
+    rom.files.iter().filter(lost)
+        .filter(|f| mode.is_playable(&suffix(&f.file_name)) && lines.iter().any(|l| matches(&f.file_name, l)))
+        .cloned().collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -212,8 +214,22 @@ mod tests {
         assert_eq!(read("*.d64"), (vec![0], vec![]));
         assert_eq!(read("* `*.D81`\n\nnope?"), (vec![1], vec!["nope?".to_string()]));
         assert!(note_lines(Mode::Pi1541, &[note("x", "other", false)]).is_none());
-        // A private note wins over a public one, which may belong to someone else.
+        // A public note may belong to someone else.
         let both = [note("*.d81", "pi1541", true), note("*.d64", "pi1541", false)];
         assert_eq!(note_lines(Mode::Pi1541, &both).unwrap(), ["*.d64"]);
+        assert!(note_lines(Mode::Pi1541, &both[..1]).is_none());
+    }
+
+    #[test]
+    fn picks_survive_a_file_that_is_missing_for_a_while() {
+        let mut rom = rom();
+        rom.files[1].missing_from_fs = true;
+        let names = |lines: &[&str]| -> Vec<i64> {
+            let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+            away(Mode::Pi1541, &rom, &lines).iter().map(|f| f.id).collect()
+        };
+        assert_eq!(names(&["Robo_1992.d81", "Robo +2 [Pure - Twins].d64"]), [1]);
+        assert_eq!(names(&["*.d8?"]), [1]);
+        assert!(names(&["*.d64", "gone.d64"]).is_empty());
     }
 }

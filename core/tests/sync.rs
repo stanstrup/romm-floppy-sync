@@ -4,6 +4,7 @@ use floppy_core::mode::{Folders, Layout, Mode};
 use floppy_core::picks::{self, Picks};
 use floppy_core::plan::{self, Index, Manifest, Plan};
 use floppy_core::romm::{sha1_hex, Note, Rom, RomFile, Romm};
+use floppy_core::saves::Saves;
 use floppy_core::sync::{self, Outcome, Request};
 use floppy_core::{backup, files, Job};
 use std::collections::HashSet;
@@ -508,10 +509,9 @@ fn old_versions_can_be_restored() {
     let rel = "L/Lotus.adf";
     s.put(rel, &save(3));
 
+    let saves = || Saves::find(s.mode, s.layout, &s.root, &s.backup, &s.server.roms(), &s.picks, 1).unwrap();
     let find = || {
-        let roms = s.server.roms();
-        let places = plan::places(s.mode, &roms, &HashSet::from([100]));
-        let all = backup::history(&s.root, &s.backup, rel, &places[&100], roms[0].files[0].sha1().unwrap()).unwrap();
+        let all = saves().history().unwrap();
         assert_eq!((all.len(), all[0].rel.as_str()), (1, rel));
         all[0].versions.clone()
     };
@@ -523,7 +523,9 @@ fn old_versions_can_be_restored() {
     assert_eq!(versions.iter().map(stored).collect::<Vec<_>>(), [save(2), save(1), original.clone()]);
     assert_eq!(versions.iter().map(|v| v.original).collect::<Vec<_>>(), [false, false, true]);
 
-    backup::restore(&s.root, &s.backup, rel, &versions[1]).unwrap();
+    let unknown = backup::Version { from: "current".into(), rel: "Zool/Zool.adf".into(), original: true };
+    assert!(saves().restore(rel, &unknown).is_err(), "a version of another game");
+    saves().restore(rel, &versions[1]).unwrap();
     assert_eq!(s.read(rel), save(1));
     // What was replaced had never been backed up. Now it is, and nothing else is lost.
     let after: Vec<Vec<u8>> = find().iter().map(stored).collect();
@@ -593,6 +595,10 @@ fn everdrive_gets_the_whole_library() {
         assert_eq!(ids, [1, 2, 3, 4], "without the game that is gone");
     }
     assert!(s.server.client().library(&["no such platform"]).unwrap().is_empty());
+    // A server that does not know the filter.
+    s.server.state.lock().unwrap().roms[3].platform_slug = Some("sms".into());
+    assert_eq!(s.server.client().library(Mode::Everdrive.platforms()).unwrap().len(), 3);
+    s.server.state.lock().unwrap().roms[3].platform_slug = Some("genesis".into());
 
     s.put("MEGA/gamedata/Sonic/save.srm", b"SAVE 1");
     s.put("MEGA/bios/mcd.bin", b"bios");

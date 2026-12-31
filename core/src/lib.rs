@@ -8,6 +8,7 @@ pub mod names;
 pub mod picks;
 pub mod plan;
 pub mod romm;
+pub mod saves;
 pub mod swaplist;
 pub mod sync;
 pub mod testkit;
@@ -45,7 +46,7 @@ impl Job<'_> {
     }
     pub fn check(&self) -> anyhow::Result<()> {
         if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            anyhow::bail!("Cancelled. Run the sync again to continue where it stopped.");
+            anyhow::bail!("Cancelled. Start it again to continue where it stopped.");
         }
         Ok(())
     }
