@@ -4,7 +4,7 @@ use crate::files::{exists, install, join, rename_new, walk, write_new};
 use crate::mode::{Layout, Mode};
 use crate::names::{game_folders, suffix};
 use crate::picks::Picks;
-use crate::plan::{self, Index, Manifest, Move, Plan, Removable};
+use crate::plan::{self, is_below, Index, Manifest, Move, Plan, Removable};
 use crate::romm::{sha1_hex, Rom, RomFile, Romm};
 use crate::{backup, swaplist, testkit, Job};
 use anyhow::{bail, Context, Result};
@@ -13,6 +13,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 const FF_CFG: &str = "\
 # FlashFloppy settings, created by RomM Floppy Sync. Edit freely: it is never overwritten.
@@ -111,8 +112,8 @@ fn change(romm: &Romm, req: &Request, job: &Job, plan: &Plan, index: &Index,
         let known = if req.mode.saves_in_games() { HashMap::new() } else { in_romm(req, index, plan) };
         // Only what the fresh comparison still calls removable.
         for r in plan.removable.iter().filter(|r| req.delete.contains(&r.rel)) {
-            if delete(req, dest, index, r, &known, job)? {
-                manifest.files.remove(&index.from_root(&r.rel));
+            if delete(req, dest, index, plan, r, &known, job)? {
+                manifest.remove(&index.from_root(&r.rel));
                 out.deleted += 1;
             }
         }
@@ -124,18 +125,31 @@ fn change(romm: &Romm, req: &Request, job: &Job, plan: &Plan, index: &Index,
     if !moves.is_empty() {
         job.phase("Moving games");
     }
-    for m in moves {
-        let (from, to) = (index.from_root(&m.from), index.from_root(&m.to));
-        if let Err(e) = move_file(req, &from, &to) {
-            job.warn(format!("Could not move {}, so it stays where it is: {e:#}", m.from));
-            continue;
+    // One can be in the way of another, so try again as long as something moves.
+    let mut left = moves;
+    while !left.is_empty() {
+        let (before, mut failed) = (left.len(), vec![]);
+        for m in left {
+            match move_file(req, index, plan, m) {
+                Ok(()) => {
+                    let (from, to) = (index.from_root(&m.from), index.from_root(&m.to));
+                    if let Some((sha1, id)) = manifest.remove(&from) {
+                        manifest.insert(to, sha1, id);
+                    }
+                    job.log(format!("Moved {} to {}", m.from, m.to));
+                    out.moved += 1;
+                    present.iter_mut().filter(|(_, rel)| *rel == m.from).for_each(|(_, rel)| *rel = m.to.clone());
+                }
+                Err(e) => failed.push((m, e)),
+            }
         }
-        if let Some(sha1) = manifest.files.remove(&from) {
-            manifest.files.insert(to, sha1);
+        if failed.len() == before {
+            for (m, e) in failed {
+                job.warn(format!("Could not move {}, so it stays where it is: {e:#}", m.from));
+            }
+            break;
         }
-        job.log(format!("Moved {} to {}", m.from, m.to));
-        out.moved += 1;
-        present.iter_mut().filter(|(_, rel)| *rel == m.from).for_each(|(_, rel)| *rel = m.to.clone());
+        left = failed.into_iter().map(|(m, _)| m).collect();
     }
 
     // Not known for every kind of drive. Then a full one shows up when a file cannot be written.
@@ -154,7 +168,7 @@ fn change(romm: &Romm, req: &Request, job: &Job, plan: &Plan, index: &Index,
     }
 
     job.phase("Copying games");
-    let games = req.mode.games_path(req.root);
+    let mut saved = Instant::now();
     for (i, c) in plan.copy.iter().enumerate() {
         job.check()?;
         job.progress(i, plan.copy.len(), c.rel.as_str());
@@ -162,10 +176,15 @@ fn change(romm: &Romm, req: &Request, job: &Job, plan: &Plan, index: &Index,
             .find(|f| f.id == c.file_id).context("lost track of a file")?;
         let plain = req.mode.is_image(&suffix(&c.name));
         let result = romm.download(c.rom_id, file, plain)
-            .and_then(|data| install(req.mode, &join(&games, &c.rel), &c.name, &data));
+            .and_then(|data| install(req.mode, &join(index.base(), &c.rel), &c.name, &data));
         match result {
             Ok(()) => {
-                manifest.files.insert(index.from_root(&c.rel), file.sha1().unwrap_or("").into());
+                manifest.insert(index.from_root(&c.rel), file.sha1().unwrap_or("").into(), Some(file.id));
+                // In case the drive is pulled out. Only the manifest knows an unpacked zip.
+                if !plain && suffix(&c.name) == ".zip" || saved.elapsed().as_secs() >= 10 {
+                    manifest.save(req.root)?;
+                    saved = Instant::now();
+                }
                 job.log(format!("Copied {}", c.rel));
                 out.copied += 1;
                 present.push((c.rom_id, c.rel.clone()));
@@ -218,13 +237,35 @@ fn remove_empty(folder: Option<&Path>, top: &Path) {
     }
 }
 
+/// Rename, also a folder into itself or out of itself, as with an unpacked zip.
+fn rename_nested(from: &Path, to: &Path, top: &Path) -> Result<()> {
+    if !to.starts_with(from) && !from.starts_with(to) {
+        return rename_new(from, to);
+    }
+    let outer = if to.starts_with(from) { from } else { to };
+    let mut name = outer.file_name().context("no name")?.to_os_string();
+    name.push(".moving");
+    let aside = outer.with_file_name(name);
+    rename_new(from, &aside)?;
+    remove_empty(from.parent(), top);
+    let result = fs::create_dir_all(to.parent().context("no folder")?).map_err(Into::into).and_then(|()| rename_new(&aside, to));
+    if result.is_err() {
+        fs::create_dir_all(from.parent().context("no folder")?)?;
+        rename_new(&aside, from)?;
+    }
+    result
+}
+
 /// Move a file or an unpacked zip, here and in the backup, which mirrors the drive.
-fn move_file(req: &Request, from: &str, to: &str) -> Result<()> {
+fn move_file(req: &Request, index: &Index, plan: &Plan, m: &Move) -> Result<()> {
+    if holds_others(plan, &m.from) {
+        bail!("there are other games in that folder");
+    }
     let one = |root: &Path| -> Result<()> {
-        let (from, to) = (join(root, from), join(root, to));
+        let (from, to) = (join(root, &index.from_root(&m.from)), join(root, &index.from_root(&m.to)));
+        let games = join(root, index.from_root("").trim_end_matches('/'));
         fs::create_dir_all(to.parent().context("no folder")?)?;
-        let result = rename_new(&from, &to);
-        let games = join(root, &req.mode.games_dir(req.root));
+        let result = rename_nested(&from, &to, &games);
         remove_empty(if result.is_ok() { from.parent() } else { to.parent() }, &games);
         result
     };
@@ -236,13 +277,29 @@ fn move_file(req: &Request, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
+/// Paths in the plan below a folder that are not part of that item.
+fn others_below<'p>(plan: &'p Plan, folder: &'p str) -> impl Iterator<Item = &'p str> {
+    let kept = plan.kept.iter().map(|k| k.rel.as_str());
+    let all = kept.chain(plan.removable.iter().map(|r| r.rel.as_str())).chain(plan.own.iter().map(String::as_str));
+    all.filter(move |rel| is_below(rel, folder))
+}
+
+fn holds_others(plan: &Plan, folder: &str) -> bool {
+    others_below(plan, folder).next().is_some()
+}
+
 /// Delete a file or an unpacked zip, but only if the backup, or RomM according to `known`, has
 /// identical copies.
-fn delete(req: &Request, dest: &Path, index: &Index, r: &Removable, known: &HashMap<String, String>, job: &Job) -> Result<bool> {
+fn delete(req: &Request, dest: &Path, index: &Index, plan: &Plan, r: &Removable, known: &HashMap<String, String>, job: &Job) -> Result<bool> {
     let rel = index.from_root(&r.rel);
     let path = join(req.root, &rel);
     let files: Vec<String> = if path.is_dir() {
-        walk(&path, &|_| false)?.into_iter().map(|f| format!("{rel}/{f}")).collect()
+        // Only what came out of the zip: images that belong to nothing else in the plan.
+        let others: Vec<&str> = others_below(plan, &r.rel).collect();
+        let other = |f: &str| others.iter().any(|o| *o == f || is_below(f, o));
+        walk(&path, &|_| false)?.into_iter()
+            .filter(|f| req.mode.is_image(&suffix(f)) && !other(&format!("{}/{f}", r.rel)))
+            .map(|f| format!("{rel}/{f}")).collect()
     } else {
         vec![rel.clone()]
     };
@@ -255,7 +312,7 @@ fn delete(req: &Request, dest: &Path, index: &Index, r: &Removable, known: &Hash
         fs::remove_file(join(req.root, f)).with_context(|| format!("Cannot delete {f}"))?;
     }
     let folder = if path.is_dir() { Some(path.as_path()) } else { path.parent() };
-    remove_empty(folder, &req.mode.games_path(req.root));
+    remove_empty(folder, index.base());
     job.log(format!("Deleted {}", r.rel));
     Ok(true)
 }

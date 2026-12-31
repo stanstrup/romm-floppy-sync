@@ -2,7 +2,7 @@
 
 use floppy_core::mode::{Folders, Layout, Mode};
 use floppy_core::picks::{self, Picks};
-use floppy_core::plan::{self, Index, Plan};
+use floppy_core::plan::{self, Index, Manifest, Plan};
 use floppy_core::romm::{sha1_hex, Note, Rom, RomFile, Romm};
 use floppy_core::sync::{self, Outcome, Request};
 use floppy_core::{backup, files, Job};
@@ -28,7 +28,14 @@ struct Server {
 }
 
 fn content(file: &RomFile) -> Vec<u8> {
-    format!("contents of {}", file.file_name).into_bytes()
+    let text = format!("contents of {}", file.file_name).into_bytes();
+    if !file.file_name.ends_with(".zip") {
+        return text;
+    }
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+    zip.start_file("x.adf", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(&text).unwrap();
+    zip.finish().unwrap().into_inner()
 }
 
 fn rom(id: i64, fs_name: &str, names: &[&str]) -> Rom {
@@ -638,4 +645,189 @@ fn everdrive_deletes_only_what_romm_or_the_backup_has() {
     assert_eq!(s.on_drive(), ["S/Sonic/Sonic (E).gen", "S/Sonic/Sonic (W).gen"]);
     let saved = files::walk(&s.backup.join("current"), &|_| false).unwrap();
     assert_eq!(saved, ["G/Gone/Gone.gen"], "RomM does not have it any more");
+}
+
+fn kept(p: &Plan) -> Vec<(i64, &str)> {
+    p.kept.iter().map(|k| (k.file_id, k.rel.as_str())).collect()
+}
+
+#[test]
+fn a_zip_never_stands_for_other_games_in_its_folder() {
+    let mut s = Setup::new(Mode::Gotek, vec![rom(1, "Lotus", &["Lotus.zip", "Lotus v2.adf"])]);
+    s.layout.folders = Folders::Several;
+    s.sync(&[]).unwrap();
+    s.sync(&[]).unwrap(); // so that the backup has them
+    assert_eq!(s.on_drive(), ["Lotus/Lotus v2.adf", "Lotus/Lotus/x.adf"]);
+    s.picks.insert(1, HashSet::from([101]));
+    let p = s.plan();
+    assert_eq!((kept(&p), removable(&p)), (vec![(101, "Lotus/Lotus v2.adf")], vec!["Lotus/Lotus"]));
+    s.sync(&["Lotus", "Lotus/Lotus"]).unwrap();
+    assert_eq!(s.on_drive(), ["Lotus/Lotus v2.adf"]);
+}
+
+#[test]
+fn a_zip_never_claims_the_users_folder() {
+    for folders in [Folders::Always, Folders::Several, Folders::Never] {
+        let mut s = Setup::new(Mode::Gotek, vec![rom(1, "Turrican", &["Turrican.zip"])]);
+        s.layout.folders = folders;
+        s.put("Turrican/mine.adf", b"mine");
+        s.picks.insert(1, HashSet::new());
+        let p = s.plan();
+        assert_eq!((removable(&p), p.own.as_slice()), (vec![], &["Turrican/mine.adf".to_string()][..]), "{folders:?}");
+        s.picks.clear();
+        assert_eq!(s.sync(&[]).unwrap().failed.len(), 0, "{folders:?}");
+        s.sync(&[]).unwrap();
+        s.picks.insert(1, HashSet::new());
+        let all: Vec<String> = s.plan().removable.into_iter().map(|r| r.rel).collect();
+        s.sync(&all.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        assert_eq!(s.on_drive(), ["Turrican/mine.adf"], "{folders:?}");
+    }
+}
+
+#[test]
+fn own_files_in_the_folder_of_a_zip_survive() {
+    // A zip and another version share a folder, and switching between them mixes nothing up.
+    let mut s = Setup::new(Mode::Gotek, vec![rom(1, "Turrican", &["Turrican.zip", "Turrican [a].adf"])]);
+    s.layout.folders = Folders::Several;
+    s.picks.insert(1, HashSet::from([101]));
+    s.put("Turrican/Turrican [a].adf", &content(&s.server.roms()[0].files[1]));
+    s.sync(&[]).unwrap();
+    s.picks.insert(1, HashSet::from([100]));
+    let out = s.sync(&[]).unwrap();
+    assert_eq!((out.copied, out.failed.len()), (1, 0));
+    let p = s.plan();
+    assert_eq!((p.kept.len(), removable(&p)), (1, vec!["Turrican/Turrican [a].adf"]));
+}
+
+#[test]
+fn zips_move_between_layouts() {
+    for from in Layout::all() {
+        for to in Layout::all().filter(|to| *to != from) {
+            let case = format!("{from:?} -> {to:?}");
+            let mut s = Setup::new(Mode::Gotek, vec![rom(1, "Lotus", &["Lotus.zip"])]);
+            s.layout = from;
+            s.sync(&[]).unwrap();
+            let there = s.on_drive()[0].clone();
+            s.put(&there, b"SAVE");
+            s.sync(&[]).unwrap();
+            s.layout = to;
+            let moves: Vec<String> = s.plan().moves.into_iter().map(|m| m.from).collect();
+            let out = s.sync_moving(&[], &moves).unwrap();
+            assert_eq!((out.moved, out.copied), (moves.len(), 0), "{case}");
+            let p = s.plan();
+            assert_eq!((p.moves.len(), p.copy.len(), p.kept.len()), (0, 0, 1), "{case}");
+            assert_eq!(s.on_drive().len(), 1, "{case}");
+            assert_eq!(s.read(&s.on_drive()[0]), b"SAVE", "{case}");
+        }
+    }
+}
+
+#[test]
+fn games_with_the_same_file_name_are_not_mixed_up() {
+    for old_manifest in [false, true] {
+        for gone in [false, true] {
+            let mut a = rom(1, "Tapper", &["Tapper.d64"]);
+            let mut b = rom(2, "Tapper II", &["Tapper.d64"]);
+            // Files of the same size, but not the same.
+            a.files[0].sha1_hash = Some("a".repeat(40));
+            b.files[0].sha1_hash = Some("b".repeat(40));
+            let mut s = Setup::new(Mode::Pi1541, vec![a, b]);
+            let size = content(&s.server.roms()[0].files[0]).len();
+            s.put("Tapper.d64", &vec![1; size]);
+            s.put("Tapper (200).d64", &vec![2; size]);
+            let mut json = serde_json::json!({"files": {
+                "1541/games/Tapper.d64": "a".repeat(40), "1541/games/Tapper (200).d64": "b".repeat(40)}});
+            if !old_manifest {
+                json["ids"] = serde_json::json!({"1541/games/Tapper.d64": 100, "1541/games/Tapper (200).d64": 200});
+            }
+            std::fs::write(s.root.join(files::MANIFEST), json.to_string()).unwrap();
+            assert_eq!(kept(&s.plan()), [(100, "Tapper.d64"), (200, "Tapper (200).d64")]);
+            if gone {
+                s.server.state.lock().unwrap().roms.remove(0);
+            } else {
+                s.picks.insert(1, HashSet::new());
+            }
+            for _ in 0..2 {
+                let p = s.plan();
+                let case = format!("old {old_manifest} gone {gone}");
+                assert_eq!(kept(&p), [(200, "Tapper (200).d64")], "{case}");
+                assert_eq!(removable(&p), ["Tapper.d64"], "{case}");
+                assert!(p.moves.is_empty() && p.copy.is_empty(), "nothing can move there yet: {case}");
+                s.sync(&[]).unwrap();
+            }
+            s.sync(&["Tapper.d64"]).unwrap();
+            assert_eq!(s.read("Tapper (200).d64"), vec![2; size]);
+            assert_eq!(s.on_drive(), ["Tapper (200).d64"]);
+        }
+    }
+}
+
+#[test]
+fn a_new_game_does_not_take_the_file_of_another() {
+    let s = Setup::new(Mode::Pi1541, vec![rom(1, "Tapper", &["Tapper.d64"])]);
+    s.sync(&[]).unwrap();
+    let size = s.read("Tapper.d64").len();
+    s.put("Tapper.d64", &vec![7; size]); // saved
+    let mut new = rom(2, "Another", &["Tapper.d64"]);
+    new.files[0].sha1_hash = None; // the server's copy cannot be told apart by its name
+    s.server.state.lock().unwrap().roms = vec![new];
+    let mut other = rom(3, "Third", &["Tapper.d64"]);
+    other.files[0].sha1_hash = Some("c".repeat(40));
+    s.server.state.lock().unwrap().roms = vec![other];
+    let p = s.plan();
+    assert_eq!((kept(&p), removable(&p), p.copy.len()), (vec![], vec!["Tapper.d64"], 1));
+    assert_eq!(p.copy[0].rel, "Tapper (300).d64", "beside the one that is there");
+}
+
+#[test]
+fn files_that_differ_from_romm_are_reported() {
+    let s = Setup::new(Mode::Everdrive, vec![rom(1, "Sonic", &["Sonic.gen"]), rom(2, "Zoop", &["Zoop.gen"])]);
+    s.sync(&[]).unwrap();
+    assert!(s.plan().differs.is_empty());
+    s.put("S/Sonic/Sonic.gen", b"cut off");
+    assert_eq!(s.plan().differs, ["S/Sonic/Sonic.gen"]);
+    // Replaced in RomM: the drive keeps its own, but says so, also after the next sync.
+    s.server.state.lock().unwrap().roms[1].files[0].sha1_hash = Some("d".repeat(40));
+    for _ in 0..2 {
+        assert_eq!(s.plan().differs, ["S/Sonic/Sonic.gen", "Z/Zoop/Zoop.gen"]);
+        s.sync(&[]).unwrap();
+    }
+}
+
+#[test]
+fn everdrive_games_folder_stays_the_same() {
+    let mut s = Setup::new(Mode::Everdrive, vec![rom(1, "Zoop", &["Zoop.gen"])]);
+    std::fs::create_dir_all(s.root.join("My games/Z")).unwrap();
+    s.sync(&[]).unwrap();
+    s.server.state.lock().unwrap().roms.push(rom(2, "Sonic", &["Sonic.gen"]));
+    s.layout.letters = false;
+    let out = s.sync_moving(&[], &["Z/Zoop/Zoop.gen".into()]).unwrap();
+    assert_eq!((out.moved, out.copied), (1, 1));
+    let games = || files::walk(&s.root, &|r| r == files::MANIFEST).unwrap();
+    assert_eq!(games(), ["My games/Sonic/Sonic.gen", "My games/Zoop/Zoop.gen"]);
+    let p = s.plan();
+    assert_eq!((p.kept.len(), p.moves.len(), p.copy.len()), (2, 0, 0));
+
+    // The same for games in the root, when another folder looks like a games folder.
+    let mut s = Setup::new(Mode::Everdrive, vec![rom(1, "Zoop", &["Zoop.gen"])]);
+    s.layout.letters = false;
+    s.sync(&[]).unwrap();
+    std::fs::create_dir_all(s.root.join("Homebrew/A")).unwrap();
+    assert_eq!(kept(&s.plan()), [(100, "Zoop/Zoop.gen")]);
+}
+
+#[test]
+fn an_interrupted_sync_remembers_what_it_copied() {
+    let names: Vec<String> = (0..3).map(|i| format!("Game {i}.zip")).collect();
+    let roms = names.iter().enumerate().map(|(i, n)| rom(i as i64 + 1, &n[..6], &[n])).collect();
+    let s = Setup::new(Mode::Gotek, roms);
+    let req = Request { mode: s.mode, layout: s.layout, root: &s.root, backup: None, roms: &s.server.roms(), picks: &s.picks, delete: &[], moves: &[], testkit: false, swap_lists: true };
+    let seen = Mutex::new(None);
+    let report = |e| {
+        if matches!(e, floppy_core::Event::Progress { done: 2, .. }) {
+            *seen.lock().unwrap() = Some(Manifest::load(&s.root).files.len()); // the stick is pulled out here
+        }
+    };
+    sync::run(&s.server.client(), &req, &Job { report: &report, cancel: &AtomicBool::new(false) }).unwrap();
+    assert!(seen.lock().unwrap().unwrap() >= 1);
 }
