@@ -46,7 +46,7 @@ jobs:
           node-version: 24
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked -p romm-floppy-sync
-      - run: node --test tests/ui/tags.test.mjs
+      - run: node --test tests/ui/tags.test.mjs tests/ui/drives.test.mjs
       - run: node tests/ui/run.mjs
       - if: failure()
         uses: actions/upload-artifact@v7

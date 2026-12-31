@@ -1,4 +1,5 @@
 import { explain } from "./tags.js";
+import { selectDrive } from "./drives.js";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -17,6 +18,7 @@ const state = {
   games: null, // null while loading
   drives: [],
   root: "", // where the selected drive can be opened
+  used: false, // a drive was selected in this mode
   preview: null,
   open: new Set(),
   explained: new Set(), // ids of the files whose name is explained
@@ -100,11 +102,8 @@ async function loadDrives() {
     const drives = await invoke("list_drives", { mode });
     if (mode !== state.mode) return;
     state.drives = drives;
-    const roots = drives.flatMap((d) => d.volumes.map((v) => v.volume.root)).filter(Boolean);
-    if (!roots.includes(state.root) && state.root !== modeSettings().folder) state.root = "";
-    // Select the only drive that is ready. With several, the user must choose.
-    const ready = drives.flatMap((d) => d.volumes).filter((v) => !v.problems.length);
-    if (!state.root && ready.length === 1) state.root = ready[0].volume.root;
+    state.used ||= state.root !== "";
+    state.root = selectDrive(drives, state.root, modeSettings().folder, state.used);
   } catch (e) {
     state.error = String(e);
   } finally {
@@ -135,7 +134,7 @@ async function loadPreview(rescan) {
 async function switchMode(mode) {
   if (mode === state.mode) return;
   await flushPicks();
-  Object.assign(state, { mode, root: "", preview: null, error: "", drives: [] });
+  Object.assign(state, { mode, root: "", used: false, preview: null, error: "", drives: [] });
   state.settings.last_mode = mode;
   saveSettings();
   await Promise.all([loadDrives(), loadGames()]);
@@ -481,7 +480,7 @@ async function eject(root) {
   } catch (e) {
     return showError("The drive was not ejected", e);
   }
-  if (state.root === root) state.root = "";
+  if (state.root === root) Object.assign(state, { root: "", used: true });
   dialog("Ejected", [h("p", {}, "You can unplug the drive now.")], [closeButton()]);
   await loadDrives();
   await loadPreview(true);
